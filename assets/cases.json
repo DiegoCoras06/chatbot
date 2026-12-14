@@ -1,0 +1,117 @@
+{
+  "stages": [
+    "Interpretar",
+    "Analizar",
+    "Evaluar",
+    "Inferir",
+    "Explicar",
+    "Revisar"
+  ],
+  "free": {
+    "id": "libre",
+    "title": "Exploración libre",
+    "skill": "Plantear una idea",
+    "brief": "Elige una duda o un problema que quieras comprender mejor.",
+    "deliverable": "Una conclusión propia, revisada",
+    "questions": [
+      "¿Qué pregunta o problema quieres explorar y cuál es tu primera idea?",
+      "¿Qué supuesto sostiene tu propuesta?",
+      "¿Qué evidencia te permitiría evaluar ese supuesto?",
+      "¿Qué conclusión provisional puedes sacar con esa evidencia?",
+      "¿Cómo justificarías tu conclusión a alguien que no la comparte?",
+      "¿Qué cambiarías de tu propuesta si apareciera evidencia en contra?"
+    ]
+  },
+  "cases": [
+    {
+      "id": "impresion",
+      "title": "El laboratorio no imprime",
+      "skill": "Interpretar un reporte",
+      "brief": "Tres equipos no imprimieron después del cambio de cartucho. Desde recepción sí salió una página. Un usuario afirma que toda la red falló, pero no se registró la hora de su intento.",
+      "deliverable": "Resumen razonado del incidente",
+      "questions": [
+        "¿Qué problema describirías usando solamente los hechos del reporte?",
+        "¿Qué dato del reporte conviene comprobar primero para precisar el alcance?",
+        "¿Qué evidencia permitiría evaluar la afirmación de que falló toda la red?",
+        "¿Qué hipótesis provisional sostendrías con los hechos actuales?",
+        "¿Cómo justificarías tu hipótesis ante el responsable del laboratorio?",
+        "¿Qué cambiarías de tu interpretación si otro equipo del laboratorio sí logra imprimir?"
+      ]
+    },
+    {
+      "id": "wifi",
+      "title": "Una red que se corta",
+      "skill": "Investigar causas",
+      "brief": "El Wi-Fi pierde conexión entre las 11:00 y las 12:00 en dos aulas. Un punto de acceso vecino sigue activo. Los reportes no distinguen entre perder la señal y perder internet.",
+      "deliverable": "Dos hipótesis y datos para distinguirlas",
+      "questions": [
+        "¿Cómo formularías el problema con los datos disponibles?",
+        "¿Qué segunda hipótesis podría competir con la que propones?",
+        "¿Qué dato ayudaría a distinguir tus dos hipótesis?",
+        "¿Qué causa considerarías provisional con la evidencia disponible?",
+        "¿Cómo explicarías el criterio que usaste para priorizar una hipótesis?",
+        "¿Cómo cambiaría tu hipótesis si los cortes ocurren con señal fuerte?"
+      ]
+    },
+    {
+      "id": "respaldo",
+      "title": "¿Dónde guardar los archivos?",
+      "skill": "Comparar alternativas",
+      "brief": "Un laboratorio dispone de S/ 90 al mes. Un disco local cuesta S/ 55 al mes y permite recuperar en una hora. Una copia remota cuesta S/ 85 y puede tardar cuatro horas en restaurar. El laboratorio quiere resistir el robo de equipos.",
+      "deliverable": "Matriz de criterios y decisión justificada",
+      "questions": [
+        "¿Qué criterio usarías primero para comparar ambas opciones?",
+        "¿Qué supuesto sobre las pérdidas estás usando al comparar las opciones?",
+        "¿Qué peso debería recibir el tiempo de recuperación en tu matriz?",
+        "¿Qué opción considerarías provisional según tus criterios?",
+        "¿Cómo defenderías tu elección ante quien prioriza un criterio distinto?",
+        "¿Qué revisarías de tu decisión si el tiempo máximo de recuperación pasa a dos horas?"
+      ]
+    },
+    {
+      "id": "registro",
+      "title": "Personas que dejan el registro",
+      "skill": "Inferir con evidencia parcial",
+      "brief": "De 240 visitas, 95 personas abandonaron el registro antes de verificar su correo. Solo hay cifras por pantalla y faltan datos sobre el dispositivo, el tiempo de carga y la entrega del correo.",
+      "deliverable": "Hipótesis y evidencia que podría refutarla",
+      "questions": [
+        "¿Cuál sería tu primera interpretación del abandono observado?",
+        "¿Qué parte del proceso estás suponiendo que afecta el abandono?",
+        "¿Qué evidencia necesitarías para evaluar tu supuesto?",
+        "¿Cómo formularías una conclusión provisional sin atribuir una causa definitiva?",
+        "¿Cómo comunicarías el límite de tu conclusión al equipo del producto?",
+        "¿Qué resultado te haría abandonar tu hipótesis inicial?"
+      ]
+    },
+    {
+      "id": "accesibilidad",
+      "title": "Un portal para más personas",
+      "skill": "Justificar una decisión",
+      "brief": "El equipo puede financiar una sola mejora este mes. Cuatro usuarios reportaron que el menú no funciona con teclado y siete reportaron que el contraste dificulta leer los buscadores. Todavía no se sabe qué tareas quedaron bloqueadas.",
+      "deliverable": "Argumento con evidencia, ventaja y limitación",
+      "questions": [
+        "¿Qué objetivo priorizarías para decidir entre ambas mejoras?",
+        "¿Qué diferencia hay entre una molestia reportada y una tarea bloqueada?",
+        "¿Qué evidencia adicional necesitarías para comparar el impacto?",
+        "¿Qué decisión provisional tomarías con lo que ya sabes?",
+        "¿Qué evidencia usarías para defender tu decisión y reconocer su principal limitación?",
+        "¿Qué cambiarías si se descubre que el menú bloquea un trámite obligatorio?"
+      ]
+    },
+    {
+      "id": "equipos",
+      "title": "Un laboratorio, dos turnos",
+      "skill": "Revisar ante evidencia nueva",
+      "brief": "Hay 24 equipos para dos grupos de 18 estudiantes en horarios consecutivos. Se reporta que seis equipos podrían quedar fuera de servicio, pero el mantenimiento aún no confirma cuántos estarán operativos.",
+      "deliverable": "Decisión inicial y revisión justificada",
+      "questions": [
+        "¿Cómo distribuirías los equipos con la información actual?",
+        "¿Qué supuesto de disponibilidad sostiene tu propuesta inicial?",
+        "¿Qué dato del mantenimiento necesitarías para evaluar la propuesta?",
+        "¿Qué alternativa mantendrías lista si se confirma la baja de seis equipos?",
+        "¿Cómo justificarías tus prioridades a los dos grupos?",
+        "Si ocho equipos quedan fuera de servicio y un grupo puede cambiar de aula, ¿cómo revisarías tu distribución?"
+      ]
+    }
+  ]
+}

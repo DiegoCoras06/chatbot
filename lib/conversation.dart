@@ -1,0 +1,1209 @@
+import 'dart:async';
+
+import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
+import 'package:material_ui/material_ui.dart';
+
+import 'avatar.dart';
+import 'design.dart';
+import 'tutor.dart';
+import 'voice.dart';
+
+class Conversation extends StatefulWidget {
+  const Conversation({
+    super.key,
+    required this.studyCase,
+    required this.stages,
+    required this.client,
+    this.startInVoiceMode = false,
+    this.saved,
+  });
+  final StudyCase studyCase;
+  final List<String> stages;
+  final TutorClient client;
+  final bool startInVoiceMode;
+  final SavedConversation? saved;
+
+  @override
+  State<Conversation> createState() => _ConversationState();
+}
+
+class _ConversationState extends State<Conversation>
+    with WidgetsBindingObserver {
+  final _draft = TextEditingController();
+  final _draftFocus = FocusNode();
+  final _scroll = ScrollController();
+  final _voice = VoiceTools.shared;
+  final _exchanges = <Exchange>[];
+  String? _pending;
+  String? _failure;
+  String? _voiceNotice;
+  bool _canRetryMic = false;
+  int _stage = 0;
+  int _version = 0;
+  String? _conversationId;
+  ({String message, TurnIntent intent, String id})? _retry;
+  int? _speaking;
+  int _speechGeneration = 0;
+  int _dictationGeneration = 0;
+  bool _listening = false;
+  bool _voiceBusy = false;
+  bool _hasProposal = false;
+  bool _interrupted = false;
+  bool _lightweight = false;
+  late bool _autoRead = widget.startInVoiceMode;
+
+  bool get _sending => _pending != null;
+  StudyCase get _studyCase => widget.studyCase;
+
+  List<String> get _starterPrompts => _studyCase.isFree
+      ? const [
+          '¿Cómo distingo un hecho de una opinión?',
+          'Ayúdame a examinar los supuestos de una idea.',
+          '¿Puedes darme un ejemplo de un argumento bien fundamentado?',
+        ]
+      : const [
+          '¿Qué hechos del caso conviene identificar primero?',
+          'Ayúdame a detectar los supuestos del reporte.',
+          '¿Qué evidencia necesitaría para comparar dos explicaciones?',
+        ];
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    final saved = widget.saved;
+    if (widget.client.requiresLogin) {
+      _conversationId = saved?.id ?? newConversationId();
+    }
+    if (saved != null) {
+      _stage = saved.stage;
+      _version = saved.version;
+      _hasProposal = saved.hasProposal;
+      _exchanges.addAll(saved.turns);
+      _toBottom();
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      _dictationGeneration++;
+      _speechGeneration++;
+      if (mounted) {
+        setState(() {
+          _listening = false;
+          _voiceBusy = false;
+          _speaking = null;
+        });
+      }
+      unawaited(_releaseVoice());
+    }
+  }
+
+  Future<void> _releaseVoice() async {
+    try {
+      await _voice.cancelListening();
+    } catch (_) {}
+    try {
+      await _voice.stopSpeaking();
+    } catch (_) {}
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _dictationGeneration++;
+    _speechGeneration++;
+    unawaited(_releaseVoice());
+    _draft.dispose();
+    _draftFocus.dispose();
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  void _toBottom() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scroll.hasClients) return;
+      final bottom = _scroll.position.maxScrollExtent;
+      if (MediaQuery.disableAnimationsOf(context)) {
+        _scroll.jumpTo(bottom);
+      } else {
+        unawaited(
+          _scroll.animateTo(
+            bottom,
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOut,
+          ),
+        );
+      }
+    });
+  }
+
+  Future<void> _send([TurnIntent intent = TurnIntent.dialogue]) async {
+    if (_sending || _listening || _voiceBusy) return;
+    final draft = _draft.text.trim();
+    final message = switch (intent) {
+      TurnIntent.dialogue => draft,
+      TurnIntent.hint => 'Quiero una pista para continuar.',
+      TurnIntent.revise => 'Quiero revisar mi propuesta inicial.',
+    };
+    if (message.isEmpty) return;
+    if (message.length > 1800) {
+      setState(() => _failure = 'Acorta tu mensaje a 1800 caracteres.');
+      return;
+    }
+    final last = widget.stages.length - 1;
+    final target = switch (intent) {
+      TurnIntent.hint => _stage,
+      TurnIntent.revise => last,
+      TurnIntent.dialogue => (_stage + 1).clamp(0, last),
+    };
+    final past = List<Exchange>.of(_exchanges);
+    if (widget.client.requiresLogin &&
+        (_retry?.message != message || _retry?.intent != intent)) {
+      _retry = (message: message, intent: intent, id: newConversationId());
+    }
+    _dictationGeneration++;
+    setState(() {
+      _pending = message;
+      _failure = null;
+      _voiceNotice = null;
+      _canRetryMic = false;
+      _interrupted = false;
+      if (intent == TurnIntent.dialogue) _draft.clear();
+    });
+    _toBottom();
+    try {
+      final reply = await widget.client.answer(
+        studyCase: _studyCase,
+        stage: target,
+        message: message,
+        intent: intent,
+        previous: past,
+        voiceMode: _autoRead,
+        currentStage: _stage,
+        conversationId: _conversationId,
+        requestId: _retry?.id,
+        version: _version,
+      );
+      if (!mounted) return;
+      setState(() {
+        _pending = null;
+        _exchanges.add(Exchange(message, reply));
+        _retry = null;
+        _version = reply.savedVersion ?? _version;
+        if (reply.origin != 'guia') {
+          _stage =
+              reply.savedStage ??
+              (reply.origin != 'ia' ||
+                      intent == TurnIntent.revise ||
+                      reply.advance == true
+                  ? target
+                  : _stage);
+          if (intent == TurnIntent.dialogue) _hasProposal = true;
+        }
+      });
+      _toBottom();
+      if (_autoRead && !_listening && !_voiceBusy) {
+        unawaited(_read(_exchanges.length, reply.spoken, toggle: false));
+      }
+    } on TutorFailure catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _pending = null;
+        _failure = error.message;
+        if (intent == TurnIntent.dialogue) {
+          _draft.value = TextEditingValue(
+            text: draft,
+            selection: TextSelection.collapsed(offset: draft.length),
+          );
+        }
+      });
+    }
+  }
+
+  Future<void> _toggleMic() async {
+    if (_sending || _voiceBusy) return;
+    if (_listening) {
+      setState(() => _voiceBusy = true);
+      try {
+        await _voice.stopListening();
+      } catch (_) {
+        if (mounted) {
+          setState(() {
+            _voiceNotice = 'El micrófono se interrumpió.';
+            _canRetryMic = true;
+          });
+        }
+      } finally {
+        if (mounted) {
+          setState(() {
+            _voiceBusy = false;
+            _listening = false;
+          });
+        }
+      }
+      return;
+    }
+    final prefix = _draft.text.trimRight();
+    final generation = ++_dictationGeneration;
+    setState(() {
+      _voiceBusy = true;
+      _voiceNotice = null;
+      _canRetryMic = false;
+      _interrupted = false;
+    });
+    try {
+      _speechGeneration++;
+      if (_speaking != null) {
+        setState(() => _speaking = null);
+        await _voice.stopSpeaking();
+      }
+      if (!mounted || generation != _dictationGeneration) return;
+      final available = await _voice.prepare(
+        onStatus: (status) {
+          if (mounted &&
+              generation == _dictationGeneration &&
+              (status == 'notListening' || status == 'done')) {
+            setState(() => _listening = false);
+          }
+        },
+        onError: () {
+          if (mounted && generation == _dictationGeneration) {
+            setState(() {
+              _listening = false;
+              _canRetryMic = true;
+              _voiceNotice =
+                  'No se pudo reconocer la voz. Revisa el micrófono o escribe tu respuesta.';
+            });
+          }
+        },
+      );
+      if (!mounted || generation != _dictationGeneration) return;
+      if (!available) {
+        setState(() {
+          _voiceNotice =
+              'Revisa el permiso de micrófono y vuelve a intentarlo. También puedes escribir.';
+          _canRetryMic = true;
+        });
+        return;
+      }
+      setState(() => _listening = true);
+      await _voice.listen((words) {
+        if (!mounted ||
+            generation != _dictationGeneration ||
+            words.trim().isEmpty) {
+          return;
+        }
+        final combined = prefix.isEmpty ? words : '$prefix $words';
+        final text = combined.length > 1800
+            ? combined.substring(0, 1800)
+            : combined;
+        _draft.value = TextEditingValue(
+          text: text,
+          selection: TextSelection.collapsed(offset: text.length),
+        );
+      });
+    } catch (_) {
+      if (mounted && generation == _dictationGeneration) {
+        setState(() {
+          _listening = false;
+          _voiceNotice = 'El dictado no está disponible en este dispositivo.';
+          _canRetryMic = true;
+        });
+      }
+    } finally {
+      if (mounted && generation == _dictationGeneration) {
+        setState(() => _voiceBusy = false);
+      }
+    }
+  }
+
+  Future<void> _read(int index, String text, {bool toggle = true}) async {
+    if (_listening || _voiceBusy) return;
+    final stop = toggle && _speaking == index;
+    final generation = ++_speechGeneration;
+    setState(() {
+      _speaking = stop ? null : index;
+      _voiceNotice = null;
+      _canRetryMic = false;
+      _interrupted = stop;
+    });
+    try {
+      await _voice.stopSpeaking();
+      if (!mounted || generation != _speechGeneration || stop) return;
+      await _voice.speak(text);
+    } catch (_) {
+      if (mounted && generation == _speechGeneration) {
+        setState(
+          () => _voiceNotice =
+              'La lectura no está disponible en este dispositivo.',
+        );
+      }
+    } finally {
+      if (mounted && generation == _speechGeneration) {
+        setState(() => _speaking = null);
+      }
+    }
+  }
+
+  void _showCase() => showModalBottomSheet<void>(
+    context: context,
+    showDragHandle: true,
+    isScrollControlled: true,
+    builder: (context) => SafeArea(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(22, 0, 22, 22),
+        child: _CasePanel(
+          studyCase: _studyCase,
+          stages: widget.stages,
+          stage: _stage,
+        ),
+      ),
+    ),
+  );
+
+  void _fillDraft(String text) {
+    _draft.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: text.length),
+    );
+    _draftFocus.requestFocus();
+  }
+
+  Future<void> _showSummary() async {
+    final latest = _exchanges.lastOrNull;
+    if (latest == null) return;
+    _draftFocus.unfocus();
+    final next = latest.reply.category == 'solución'
+        ? '¿En qué otra situación podría aplicar esta explicación?'
+        : '¿Qué evidencia me ayudaría a revisar mi conclusión?';
+    final useNext = await showModalBottomSheet<bool>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (context) => SafeArea(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                'Resumen de la sesión',
+                style: context.typography.headlineSmall,
+              ),
+              const SizedBox(height: 7),
+              Text(
+                '${_studyCase.title} · ${widget.stages[_stage]}',
+                style: TextStyle(color: context.colors.onSurfaceVariant),
+              ),
+              const SizedBox(height: 22),
+              if (_exchanges.length > 1) ...[
+                Text(
+                  'Tu punto de partida',
+                  style: context.typography.titleMedium,
+                ),
+                const SizedBox(height: 6),
+                SelectableText(_exchanges.first.message),
+                const SizedBox(height: 18),
+              ],
+              Text('Tu último mensaje', style: context.typography.titleMedium),
+              const SizedBox(height: 6),
+              SelectableText(latest.message),
+              const SizedBox(height: 18),
+              Text(
+                'Última intervención de Menthia',
+                style: context.typography.titleMedium,
+              ),
+              const SizedBox(height: 6),
+              MarkdownBody(
+                data: latest.reply.content,
+                selectable: true,
+                imageBuilder: (_, title, alt) => Text(alt ?? title ?? ''),
+              ),
+              const SizedBox(height: 18),
+              Text(
+                'Para seguir practicando',
+                style: context.typography.titleMedium,
+              ),
+              const SizedBox(height: 6),
+              Text(next),
+              if (_draft.text.isEmpty) ...[
+                const SizedBox(height: 18),
+                FilledButton(
+                  onPressed: () => Navigator.of(context).pop(true),
+                  child: const Text('Usar esta pregunta'),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+    if (mounted && useNext == true && _draft.text.isEmpty) _fillDraft(next);
+  }
+
+  AvatarMode get _avatarMode => AvatarMode.resolve(
+    listening: _listening,
+    thinking: _sending,
+    error: _failure != null || _voiceNotice != null,
+    interrupted: _interrupted,
+    feedback: _exchanges.lastOrNull?.reply.feedback.isNotEmpty == true,
+    hasTurn: _exchanges.isNotEmpty,
+  );
+
+  void _toggleAutoRead() => setState(() => _autoRead = !_autoRead);
+
+  Future<void> _voiceSettings() => showModalBottomSheet<void>(
+    context: context,
+    showDragHandle: true,
+    builder: (context) => StatefulBuilder(
+      builder: (context, updateSheet) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 4, 20, 22),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                leading: const Icon(Icons.volume_up_outlined),
+                title: const Text('Volumen de la mentora'),
+                subtitle: Slider(
+                  value: _voice.volume,
+                  divisions: 20,
+                  label: '${(_voice.volume * 100).round()} %',
+                  onChanged: (value) {
+                    updateSheet(
+                      () => unawaited(
+                        _voice.setVolume(value).catchError((Object _) {}),
+                      ),
+                    );
+                  },
+                ),
+              ),
+              SwitchListTile(
+                secondary: const Icon(Icons.battery_saver_outlined),
+                title: const Text('Ahorro de batería'),
+                subtitle: const Text(
+                  'Reduce los efectos y el movimiento en reposo',
+                ),
+                value: _lightweight,
+                onChanged: (value) {
+                  setState(() => _lightweight = value);
+                  updateSheet(() {});
+                },
+              ),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final initial = TutorReply(question: _studyCase.questions.first);
+    final blocked = _sending || _listening || _voiceBusy;
+    final wide = MediaQuery.sizeOf(context).width >= 860;
+    return Scaffold(
+      appBar: AppBar(
+        title: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              _studyCase.title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
+            ),
+            Text(
+              '${widget.stages[_stage]} · ${_stage + 1} de ${widget.stages.length}',
+              style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant),
+            ),
+          ],
+        ),
+        actions: [
+          if (!wide)
+            IconButton(
+              tooltip: 'Leer el caso y sus etapas',
+              icon: const Icon(Icons.description_outlined),
+              onPressed: _showCase,
+            ),
+          IconButton(
+            tooltip: _autoRead
+                ? 'Desactivar lectura automática'
+                : 'Activar lectura automática',
+            isSelected: _autoRead,
+            icon: const Icon(Icons.volume_off_outlined),
+            selectedIcon: Icon(Icons.volume_up_rounded, color: colors.primary),
+            onPressed: _toggleAutoRead,
+          ),
+          const SizedBox(width: 7),
+        ],
+        bottom: PreferredSize(
+          preferredSize: const Size.fromHeight(2),
+          child: LinearProgressIndicator(
+            value: (_stage + 1) / widget.stages.length,
+            minHeight: 2,
+            backgroundColor: colors.outlineVariant,
+            color: colors.primary,
+            semanticsLabel: 'Etapa de la sesión',
+          ),
+        ),
+      ),
+      body: SafeArea(
+        top: false,
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 1310),
+            child: LayoutBuilder(
+              builder: (context, viewport) {
+                final showCompactStage =
+                    !wide &&
+                    viewport.maxHeight >= 430 &&
+                    MediaQuery.viewInsetsOf(context).bottom == 0;
+                final studio = _VoiceStudio(
+                  mode: _avatarMode,
+                  voice: _voice,
+                  lightweight: _lightweight,
+                  voiceMode: _autoRead,
+                  onSettings: _voiceSettings,
+                  onChangeMode: _toggleAutoRead,
+                  isReading: _speaking != null,
+                  isListening: _listening,
+                  onRead: _listening || _voiceBusy
+                      ? null
+                      : () {
+                          if (_speaking != null) {
+                            unawaited(_read(_speaking!, ''));
+                          } else {
+                            final last = _exchanges.isEmpty
+                                ? initial
+                                : _exchanges.last.reply;
+                            unawaited(_read(_exchanges.length, last.spoken));
+                          }
+                        },
+                  onMic: _sending || _voiceBusy ? null : _toggleMic,
+                );
+                return Row(
+                  children: [
+                    if (wide)
+                      SizedBox(
+                        width: viewport.maxWidth >= 1100 ? 365 : 304,
+                        child: ListView(
+                          padding: const EdgeInsets.all(16),
+                          children: [
+                            SizedBox(
+                              height: viewport.maxHeight < 610 ? 288 : 386,
+                              child: studio,
+                            ),
+                            const SizedBox(height: 16),
+                            _CasePanel(
+                              studyCase: _studyCase,
+                              stages: widget.stages,
+                              stage: _stage,
+                            ),
+                          ],
+                        ),
+                      ),
+                    if (wide)
+                      VerticalDivider(width: 1, color: colors.outlineVariant),
+                    Expanded(
+                      child: Column(
+                        children: [
+                          if (showCompactStage)
+                            Padding(
+                              padding: const EdgeInsets.fromLTRB(12, 9, 12, 1),
+                              child: SizedBox(
+                                height: viewport.maxHeight > 620 ? 235 : 170,
+                                child: studio,
+                              ),
+                            ),
+                          Expanded(
+                            child: ListView(
+                              controller: _scroll,
+                              padding: EdgeInsets.fromLTRB(
+                                wide ? 22 : 12,
+                                10,
+                                wide ? 22 : 12,
+                                12,
+                              ),
+                              children: [
+                                _replyCard(initial, 0),
+                                if (_exchanges.isEmpty && !_sending)
+                                  Padding(
+                                    padding: const EdgeInsets.only(bottom: 16),
+                                    child: ValueListenableBuilder(
+                                      valueListenable: _draft,
+                                      builder: (context, value, child) => Wrap(
+                                        spacing: 8,
+                                        runSpacing: 6,
+                                        children: [
+                                          for (final idea in _starterPrompts)
+                                            ActionChip(
+                                              label: Text(idea),
+                                              onPressed:
+                                                  !blocked &&
+                                                      (value.text.isEmpty ||
+                                                          _starterPrompts
+                                                              .contains(
+                                                                value.text,
+                                                              ))
+                                                  ? () => _fillDraft(idea)
+                                                  : null,
+                                            ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                for (final (index, exchange)
+                                    in _exchanges.indexed) ...[
+                                  _StudentCard(exchange.message),
+                                  _replyCard(exchange.reply, index + 1),
+                                ],
+                                if (_pending case final pending?)
+                                  _StudentCard(pending),
+                                if (_sending)
+                                  Padding(
+                                    padding: const EdgeInsets.all(9),
+                                    child: Semantics(
+                                      liveRegion: true,
+                                      child: Text(
+                                        'La mentora está preparando su respuesta…',
+                                        style: TextStyle(
+                                          color: colors.onSurfaceVariant,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                          _composer(context, blocked),
+                        ],
+                      ),
+                    ),
+                  ],
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _composer(BuildContext context, bool blocked) {
+    final colors = context.colors;
+    const radius = BorderRadius.all(Radius.circular(15));
+    final notice =
+        _failure ??
+        _voiceNotice ??
+        (_voiceBusy
+            ? _listening
+                  ? 'Deteniendo el dictado…'
+                  : 'Abriendo el micrófono…'
+            : _listening
+            ? 'Escuchando. Revisa el dictado antes de enviarlo.'
+            : _speaking != null
+            ? 'Menthia está leyendo la respuesta.'
+            : _interrupted
+            ? 'Lectura detenida.'
+            : null);
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: colors.surfaceContainer,
+        border: Border(top: BorderSide(color: colors.outlineVariant)),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 6, 12, 9),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (notice != null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(2, 2, 2, 5),
+                child: Semantics(
+                  liveRegion: true,
+                  child: Text(
+                    notice,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: _failure == null
+                          ? colors.onSurfaceVariant
+                          : colors.error,
+                    ),
+                  ),
+                ),
+              ),
+            if (_canRetryMic && _voiceNotice != null)
+              TextButton.icon(
+                onPressed: blocked ? null : _toggleMic,
+                icon: const Icon(Icons.refresh_rounded, size: 18),
+                label: const Text('Reintentar micrófono'),
+              )
+            else if (_speaking case final index?)
+              TextButton.icon(
+                onPressed: _speaking == index ? () => _read(index, '') : null,
+                icon: const Icon(Icons.stop_rounded, size: 18),
+                label: const Text('Detener voz'),
+              ),
+            Wrap(
+              spacing: 8,
+              children: [
+                ActionChip(
+                  label: const Text('Una pista'),
+                  avatar: const Icon(Icons.lightbulb_outline, size: 17),
+                  onPressed: blocked ? null : () => _send(TurnIntent.hint),
+                ),
+                if (_hasProposal && _stage != widget.stages.length - 1)
+                  ActionChip(
+                    label: const Text('Revisar mi idea'),
+                    avatar: const Icon(Icons.edit_outlined, size: 17),
+                    onPressed: blocked ? null : () => _send(TurnIntent.revise),
+                  ),
+                if (_exchanges.isNotEmpty)
+                  ActionChip(
+                    label: const Text('Resumen'),
+                    avatar: const Icon(Icons.summarize_outlined, size: 17),
+                    onPressed: blocked ? null : _showSummary,
+                  ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            Row(
+              children: [
+                IconButton.filledTonal(
+                  tooltip: _listening
+                      ? 'Detener el dictado'
+                      : 'Dictar con el micrófono',
+                  icon: Icon(
+                    _listening ? Icons.stop_rounded : Icons.mic_none_rounded,
+                  ),
+                  onPressed: _sending || _voiceBusy ? null : _toggleMic,
+                ),
+                const SizedBox(width: 7),
+                Expanded(
+                  child: TextField(
+                    controller: _draft,
+                    focusNode: _draftFocus,
+                    readOnly: blocked,
+                    maxLines: 2,
+                    minLines: 1,
+                    keyboardType: TextInputType.multiline,
+                    maxLength: 1800,
+                    decoration: const InputDecoration(
+                      hintText: 'Escribe tu idea…',
+                      counterText: '',
+                      contentPadding: EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 11,
+                      ),
+                      border: OutlineInputBorder(borderRadius: radius),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 7),
+                ValueListenableBuilder(
+                  valueListenable: _draft,
+                  builder: (context, value, child) => IconButton.filled(
+                    tooltip: 'Enviar mensaje',
+                    icon: const Icon(Icons.arrow_upward_rounded),
+                    onPressed: blocked || value.text.trim().isEmpty
+                        ? null
+                        : () => _send(),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _replyCard(TutorReply reply, int index) => _TutorCard(
+    reply: reply,
+    isSpeaking: _speaking == index,
+    onPlay: _listening || _voiceBusy ? null : () => _read(index, reply.spoken),
+  );
+}
+
+class _VoiceStudio extends StatelessWidget {
+  const _VoiceStudio({
+    required this.mode,
+    required this.voice,
+    required this.isReading,
+    required this.isListening,
+    required this.lightweight,
+    required this.voiceMode,
+    required this.onSettings,
+    required this.onChangeMode,
+    this.onRead,
+    this.onMic,
+  });
+
+  final AvatarMode mode;
+  final VoiceTools voice;
+  final bool isReading, isListening, lightweight, voiceMode;
+  final VoidCallback onSettings, onChangeMode;
+  final VoidCallback? onRead, onMic;
+
+  @override
+  Widget build(BuildContext context) => DecoratedBox(
+    decoration: BoxDecoration(
+      border: Border.all(color: context.colors.outlineVariant),
+      borderRadius: BorderRadius.circular(17),
+    ),
+    child: ClipRRect(
+      borderRadius: BorderRadius.circular(16),
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          SocratesStage(
+            mode: mode,
+            speech: voice.motion,
+            lightweight: lightweight,
+          ),
+          Positioned(
+            right: 6,
+            top: 6,
+            child: IconButton(
+              tooltip: 'Configurar la mentora',
+              style: IconButton.styleFrom(
+                backgroundColor: context.colors.surfaceContainer.withValues(
+                  alpha: .83,
+                ),
+                foregroundColor: context.colors.onSurface,
+              ),
+              icon: const Icon(Icons.tune_rounded, size: 19),
+              onPressed: onSettings,
+            ),
+          ),
+          Positioned(
+            bottom: 8,
+            left: 8,
+            right: 8,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                ListenableBuilder(
+                  listenable: voice.motion,
+                  builder: (context, _) {
+                    final caption = voice.motion.caption;
+                    if (caption.isEmpty) return const SizedBox.shrink();
+                    return Container(
+                      margin: const EdgeInsets.only(bottom: 6),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: context.colors.surfaceContainer.withValues(
+                          alpha: .88,
+                        ),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Text(
+                        caption,
+                        textAlign: TextAlign.center,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: context.colors.onSurface,
+                          fontSize: 12,
+                          height: 1.2,
+                        ),
+                      ),
+                    );
+                  },
+                ),
+                DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: context.colors.surfaceContainer.withValues(
+                      alpha: .88,
+                    ),
+                    borderRadius: BorderRadius.circular(32),
+                    border: Border.all(color: context.colors.outlineVariant),
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 4,
+                      vertical: 2,
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        IconButton(
+                          tooltip: isReading
+                              ? 'Interrumpir la voz'
+                              : 'Escuchar a la mentora',
+                          color: isReading
+                              ? const Color(0xFFFF6572)
+                              : context.colors.onSurface,
+                          icon: Icon(
+                            isReading
+                                ? Icons.stop_rounded
+                                : Icons.volume_up_outlined,
+                            size: 20,
+                          ),
+                          onPressed: onRead,
+                        ),
+                        IconButton.filled(
+                          tooltip: isListening
+                              ? 'Detener micrófono'
+                              : 'Hablar con la mentora',
+                          style: IconButton.styleFrom(
+                            backgroundColor: context.colors.primary,
+                            foregroundColor: context.colors.onPrimary,
+                          ),
+                          icon: Icon(
+                            isListening
+                                ? Icons.mic_off_rounded
+                                : Icons.mic_rounded,
+                            size: 22,
+                          ),
+                          onPressed: onMic,
+                        ),
+                        IconButton(
+                          tooltip: voiceMode
+                              ? 'Cambiar a modo texto'
+                              : 'Cambiar a modo voz',
+                          color: voiceMode
+                              ? context.colors.primary
+                              : context.colors.onSurface,
+                          icon: Icon(
+                            voiceMode
+                                ? Icons.graphic_eq_rounded
+                                : Icons.keyboard_outlined,
+                            size: 20,
+                          ),
+                          onPressed: onChangeMode,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
+class _CasePanel extends StatelessWidget {
+  const _CasePanel({
+    required this.studyCase,
+    required this.stages,
+    required this.stage,
+  });
+  final StudyCase studyCase;
+  final List<String> stages;
+  final int stage;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    return Container(
+      padding: const EdgeInsets.all(15),
+      decoration: BoxDecoration(
+        color: colors.surfaceContainer,
+        borderRadius: BorderRadius.circular(17),
+        border: Border.all(color: colors.outlineVariant),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            studyCase.skill,
+            style: TextStyle(
+              color: colors.secondary,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(studyCase.title, style: context.typography.titleLarge),
+          const SizedBox(height: 11),
+          Text(studyCase.brief),
+          const SizedBox(height: 8),
+          Text(
+            'Tu objetivo: ${studyCase.deliverable}',
+            style: TextStyle(color: colors.onSurfaceVariant),
+          ),
+          const Divider(height: 24),
+          Wrap(
+            spacing: 7,
+            runSpacing: 7,
+            children: [
+              for (final (index, label) in stages.indexed)
+                DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: index == stage
+                        ? colors.primaryContainer
+                        : colors.surfaceContainerHigh,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 5,
+                    ),
+                    child: Text(
+                      label,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: index == stage
+                            ? FontWeight.w700
+                            : FontWeight.w400,
+                        color: index == stage
+                            ? colors.onPrimaryContainer
+                            : colors.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _TutorCard extends StatelessWidget {
+  const _TutorCard({
+    required this.reply,
+    required this.isSpeaking,
+    this.onPlay,
+  });
+  final TutorReply reply;
+  final bool isSpeaking;
+  final VoidCallback? onPlay;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    return Align(
+      alignment: Alignment.centerLeft,
+      child: Container(
+        constraints: const BoxConstraints(maxWidth: 620),
+        decoration: BoxDecoration(
+          color: colors.surfaceContainer,
+          border: Border.all(
+            color: isSpeaking ? colors.primary : colors.outlineVariant,
+          ),
+          borderRadius: const BorderRadius.only(
+            topLeft: Radius.circular(7),
+            topRight: Radius.circular(18),
+            bottomLeft: Radius.circular(18),
+            bottomRight: Radius.circular(18),
+          ),
+        ),
+        padding: const EdgeInsets.fromLTRB(13, 3, 9, 12),
+        margin: const EdgeInsets.only(bottom: 10, right: 16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const MenthiaMark(size: 25),
+                const SizedBox(width: 7),
+                const Expanded(
+                  child: Text(
+                    'Menthia',
+                    style: TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                ),
+                IconButton(
+                  tooltip: isSpeaking ? 'Detener lectura' : 'Escuchar turno',
+                  onPressed: onPlay,
+                  icon: Icon(
+                    isSpeaking
+                        ? Icons.stop_circle_outlined
+                        : Icons.volume_up_outlined,
+                    color: colors.primary,
+                    size: 20,
+                  ),
+                ),
+              ],
+            ),
+            if (reply.feedback.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Text(
+                  reply.feedback,
+                  style: TextStyle(color: colors.onSurfaceVariant),
+                ),
+              ),
+            if (reply.body.isNotEmpty)
+              Padding(
+                padding: EdgeInsets.only(
+                  bottom: reply.question.isEmpty ? 0 : 12,
+                ),
+                child: MarkdownBody(
+                  data: reply.body,
+                  selectable: true,
+                  forceStrutHeight: false,
+                  imageBuilder: (uri, title, alt) => Text(alt ?? title ?? ''),
+                ),
+              ),
+            if (reply.question.isNotEmpty)
+              SelectableText(
+                reply.question,
+                style: TextStyle(
+                  color: colors.onSurface,
+                  fontSize: 17,
+                  fontWeight: FontWeight.w600,
+                  height: 1.38,
+                ),
+              ),
+            if (reply.sourceLabel case final source?)
+              Padding(
+                padding: const EdgeInsets.only(top: 7),
+                child: Text(
+                  source,
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: colors.onSurfaceVariant,
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _StudentCard extends StatelessWidget {
+  const _StudentCard(this.message);
+  final String message;
+
+  @override
+  Widget build(BuildContext context) => Align(
+    alignment: Alignment.centerRight,
+    child: Container(
+      constraints: const BoxConstraints(maxWidth: 520),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      margin: const EdgeInsets.only(bottom: 10, left: 26),
+      decoration: BoxDecoration(
+        color: context.colors.primaryContainer,
+        borderRadius: const BorderRadius.only(
+          topLeft: Radius.circular(16),
+          topRight: Radius.circular(7),
+          bottomLeft: Radius.circular(16),
+          bottomRight: Radius.circular(16),
+        ),
+      ),
+      child: SelectableText(
+        message,
+        style: TextStyle(color: context.colors.onPrimaryContainer),
+      ),
+    ),
+  );
+}

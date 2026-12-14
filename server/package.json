@@ -1,0 +1,20 @@
+{
+  "name": "socrates-api",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node --env-file-if-exists=../.env --env-file-if-exists=../.env.local --env-file-if-exists=.env gateway.mjs",
+    "migrate": "node --env-file-if-exists=../.env --env-file-if-exists=../.env.local --env-file-if-exists=.env migrate.mjs",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@neon/auth": "^0.8.2",
+    "pg": "^8.16.3"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.3.14"
+  }
+}

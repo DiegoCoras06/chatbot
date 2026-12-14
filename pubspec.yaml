@@ -1,0 +1,25 @@
+name: agora_socratica
+description: Cuaderno de práctica socrática por texto y voz.
+publish_to: none
+version: 0.1.0+1
+environment:
+  sdk: '>=3.10.0 <4.0.0'
+dependencies:
+  flutter:
+    sdk: flutter
+  material_ui: ^1.13.0
+  http: ^1.5.0
+  speech_to_text: ^7.5.0
+  flutter_tts: ^4.2.5
+  flutter_markdown_plus: 1.1.0
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/cases.json
+    - assets/images/pearl-mentor.png
+    - assets/images/menthia-mark.png
+    - assets/models/mentor.glb
