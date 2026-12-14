@@ -2,9 +2,12 @@ import 'dart:async';
 
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
 
 import 'avatar.dart';
+import 'circuit_lines.dart';
 import 'design.dart';
+import 'learning.dart';
 import 'tutor.dart';
 import 'voice.dart';
 
@@ -16,12 +19,14 @@ class Conversation extends StatefulWidget {
     required this.client,
     this.startInVoiceMode = false,
     this.saved,
+    this.initialDraft,
   });
   final StudyCase studyCase;
   final List<String> stages;
   final TutorClient client;
   final bool startInVoiceMode;
   final SavedConversation? saved;
+  final String? initialDraft;
 
   @override
   State<Conversation> createState() => _ConversationState();
@@ -31,7 +36,7 @@ class _ConversationState extends State<Conversation>
     with WidgetsBindingObserver {
   final _draft = TextEditingController();
   final _draftFocus = FocusNode();
-  final _scroll = ScrollController();
+  final _scroll = ItemScrollController();
   final _voice = VoiceTools.shared;
   final _exchanges = <Exchange>[];
   String? _pending;
@@ -51,6 +56,9 @@ class _ConversationState extends State<Conversation>
   bool _interrupted = false;
   bool _lightweight = false;
   late bool _autoRead = widget.startInVoiceMode;
+  late bool _immersive = widget.startInVoiceMode;
+  late final _learning = LearningStore(widget.client);
+  late final _learningSession = _conversationId ?? newConversationId();
 
   bool get _sending => _pending != null;
   StudyCase get _studyCase => widget.studyCase;
@@ -71,6 +79,7 @@ class _ConversationState extends State<Conversation>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    if (widget.initialDraft case final draft?) _draft.text = draft;
     final saved = widget.saved;
     if (widget.client.requiresLogin) {
       _conversationId = saved?.id ?? newConversationId();
@@ -118,20 +127,25 @@ class _ConversationState extends State<Conversation>
     unawaited(_releaseVoice());
     _draft.dispose();
     _draftFocus.dispose();
-    _scroll.dispose();
     super.dispose();
   }
 
   void _toBottom() {
+    final index = _sending
+        ? 2 + _exchanges.length * 2
+        : 1 + _exchanges.length * 2;
+    _goTo(index);
+  }
+
+  void _goTo(int index) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_scroll.hasClients) return;
-      final bottom = _scroll.position.maxScrollExtent;
+      if (!mounted || !_scroll.isAttached) return;
       if (MediaQuery.disableAnimationsOf(context)) {
-        _scroll.jumpTo(bottom);
+        _scroll.jumpTo(index: index);
       } else {
         unawaited(
-          _scroll.animateTo(
-            bottom,
+          _scroll.scrollTo(
+            index: index,
             duration: const Duration(milliseconds: 220),
             curve: Curves.easeOut,
           ),
@@ -141,10 +155,14 @@ class _ConversationState extends State<Conversation>
   }
 
   Future<void> _send([TurnIntent intent = TurnIntent.dialogue]) async {
+    return _sendMessage(intent);
+  }
+
+  Future<void> _sendMessage(TurnIntent intent, {String? quickAction}) async {
     if (_sending || _listening || _voiceBusy) return;
     final draft = _draft.text.trim();
     final message = switch (intent) {
-      TurnIntent.dialogue => draft,
+      TurnIntent.dialogue => quickAction ?? draft,
       TurnIntent.hint => 'Quiero una pista para continuar.',
       TurnIntent.revise => 'Quiero revisar mi propuesta inicial.',
     };
@@ -171,7 +189,7 @@ class _ConversationState extends State<Conversation>
       _voiceNotice = null;
       _canRetryMic = false;
       _interrupted = false;
-      if (intent == TurnIntent.dialogue) _draft.clear();
+      if (intent == TurnIntent.dialogue && quickAction == null) _draft.clear();
     });
     _toBottom();
     try {
@@ -213,7 +231,7 @@ class _ConversationState extends State<Conversation>
       setState(() {
         _pending = null;
         _failure = error.message;
-        if (intent == TurnIntent.dialogue) {
+        if (intent == TurnIntent.dialogue && quickAction == null) {
           _draft.value = TextEditingValue(
             text: draft,
             selection: TextSelection.collapsed(offset: draft.length),
@@ -372,6 +390,91 @@ class _ConversationState extends State<Conversation>
     _draftFocus.requestFocus();
   }
 
+  Future<void> _pin(int source, String quote) async {
+    final kind = await showModalBottomSheet<ArgumentKind>(
+      context: context,
+      showDragHandle: true,
+      builder: (context) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(18, 0, 18, 6),
+              child: Text(
+                'Añadir al mapa de argumentos',
+                style: context.typography.titleMedium,
+              ),
+            ),
+            for (final kind in ArgumentKind.values)
+              ListTile(
+                leading: Icon(kind.icon),
+                title: Text(kind.label),
+                onTap: () => Navigator.of(context).pop(kind),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || kind == null) return;
+    try {
+      await _learning.savePin(_learningSession, (
+        kind: kind,
+        source: source,
+        quote: quote,
+      ));
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('${kind.label} guardada en el mapa.')),
+        );
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('No pudimos guardar este mensaje en el mapa.'),
+          ),
+        );
+      }
+    }
+  }
+
+  Future<void> _showMap() async {
+    final source = await showModalBottomSheet<int>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      constraints: const BoxConstraints(maxWidth: 930),
+      builder: (context) =>
+          ArgumentMapSheet(store: _learning, session: _learningSession),
+    );
+    if (!mounted || source == null) return;
+    if (_immersive) setState(() => _immersive = false);
+    _goTo(source);
+  }
+
+  Future<void> _saveConclusion(String suggestion) async {
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (_) => NoteEditor(
+        question: suggestion,
+        onSave: (conclusion, change, question) => _learning.saveNote((
+          id: '${DateTime.now().microsecondsSinceEpoch}-${newConversationId()}',
+          title: _studyCase.title,
+          caseId: _studyCase.id,
+          conversationId: _conversationId,
+          conclusion: conclusion,
+          change: change,
+          question: question,
+        )),
+      ),
+    );
+    if (mounted && saved == true) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Conclusión guardada en tu cuaderno.')),
+      );
+    }
+  }
+
   Future<void> _showSummary() async {
     final latest = _exchanges.lastOrNull;
     if (latest == null) return;
@@ -430,6 +533,12 @@ class _ConversationState extends State<Conversation>
               ),
               const SizedBox(height: 6),
               Text(next),
+              const SizedBox(height: 14),
+              OutlinedButton.icon(
+                onPressed: () => Navigator.of(context).pop(false),
+                icon: const Icon(Icons.bookmark_add_outlined),
+                label: const Text('Guardar en el cuaderno'),
+              ),
               if (_draft.text.isEmpty) ...[
                 const SizedBox(height: 18),
                 FilledButton(
@@ -443,6 +552,7 @@ class _ConversationState extends State<Conversation>
       ),
     );
     if (mounted && useNext == true && _draft.text.isEmpty) _fillDraft(next);
+    if (mounted && useNext == false) await _saveConclusion(next);
   }
 
   AvatarMode get _avatarMode => AvatarMode.resolve(
@@ -509,6 +619,16 @@ class _ConversationState extends State<Conversation>
     final wide = MediaQuery.sizeOf(context).width >= 860;
     return Scaffold(
       appBar: AppBar(
+        leading: _immersive
+            ? IconButton(
+                tooltip: 'Volver al chat',
+                icon: const Icon(Icons.arrow_back_rounded),
+                onPressed: () {
+                  setState(() => _immersive = false);
+                  if (_exchanges.isNotEmpty || _sending) _toBottom();
+                },
+              )
+            : null,
         title: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -525,11 +645,28 @@ class _ConversationState extends State<Conversation>
           ],
         ),
         actions: [
-          if (!wide)
+          if (!wide && !_immersive)
             IconButton(
               tooltip: 'Leer el caso y sus etapas',
               icon: const Icon(Icons.description_outlined),
               onPressed: _showCase,
+            ),
+          IconButton(
+            tooltip: 'Mapa de argumentos',
+            icon: const Icon(Icons.account_tree_outlined),
+            onPressed: _showMap,
+          ),
+          if (!_immersive)
+            IconButton(
+              tooltip: 'Abrir escenario de voz',
+              icon: const Icon(Icons.headset_mic_outlined),
+              onPressed: () {
+                _draftFocus.unfocus();
+                setState(() {
+                  _immersive = true;
+                  _autoRead = true;
+                });
+              },
             ),
           IconButton(
             tooltip: _autoRead
@@ -569,6 +706,7 @@ class _ConversationState extends State<Conversation>
                   voice: _voice,
                   lightweight: _lightweight,
                   voiceMode: _autoRead,
+                  immersive: _immersive,
                   onSettings: _voiceSettings,
                   onChangeMode: _toggleAutoRead,
                   isReading: _speaking != null,
@@ -587,6 +725,9 @@ class _ConversationState extends State<Conversation>
                         },
                   onMic: _sending || _voiceBusy ? null : _toggleMic,
                 );
+                if (_immersive) {
+                  return _immersiveVoice(context, studio, blocked);
+                }
                 return Row(
                   children: [
                     if (wide)
@@ -622,64 +763,7 @@ class _ConversationState extends State<Conversation>
                               ),
                             ),
                           Expanded(
-                            child: ListView(
-                              controller: _scroll,
-                              padding: EdgeInsets.fromLTRB(
-                                wide ? 22 : 12,
-                                10,
-                                wide ? 22 : 12,
-                                12,
-                              ),
-                              children: [
-                                _replyCard(initial, 0),
-                                if (_exchanges.isEmpty && !_sending)
-                                  Padding(
-                                    padding: const EdgeInsets.only(bottom: 16),
-                                    child: ValueListenableBuilder(
-                                      valueListenable: _draft,
-                                      builder: (context, value, child) => Wrap(
-                                        spacing: 8,
-                                        runSpacing: 6,
-                                        children: [
-                                          for (final idea in _starterPrompts)
-                                            ActionChip(
-                                              label: Text(idea),
-                                              onPressed:
-                                                  !blocked &&
-                                                      (value.text.isEmpty ||
-                                                          _starterPrompts
-                                                              .contains(
-                                                                value.text,
-                                                              ))
-                                                  ? () => _fillDraft(idea)
-                                                  : null,
-                                            ),
-                                        ],
-                                      ),
-                                    ),
-                                  ),
-                                for (final (index, exchange)
-                                    in _exchanges.indexed) ...[
-                                  _StudentCard(exchange.message),
-                                  _replyCard(exchange.reply, index + 1),
-                                ],
-                                if (_pending case final pending?)
-                                  _StudentCard(pending),
-                                if (_sending)
-                                  Padding(
-                                    padding: const EdgeInsets.all(9),
-                                    child: Semantics(
-                                      liveRegion: true,
-                                      child: Text(
-                                        'La mentora está preparando su respuesta…',
-                                        style: TextStyle(
-                                          color: colors.onSurfaceVariant,
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                              ],
-                            ),
+                            child: _transcript(context, initial, blocked, wide),
                           ),
                           _composer(context, blocked),
                         ],
@@ -692,6 +776,154 @@ class _ConversationState extends State<Conversation>
           ),
         ),
       ),
+    );
+  }
+
+  Widget _transcript(
+    BuildContext context,
+    TutorReply initial,
+    bool blocked,
+    bool wide,
+  ) {
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        const CircuitLines(),
+        ScrollablePositionedList.builder(
+          itemScrollController: _scroll,
+          padding: EdgeInsets.fromLTRB(wide ? 22 : 12, 10, wide ? 22 : 12, 12),
+          itemCount: 2 + _exchanges.length * 2 + (_sending ? 2 : 0),
+          itemBuilder: (context, index) {
+            if (index == 0) return _replyCard(initial, 0, blocked, source: 0);
+            if (index == 1) {
+              if (_exchanges.isNotEmpty || _sending) {
+                return const SizedBox.shrink();
+              }
+              return Padding(
+                padding: const EdgeInsets.only(bottom: 16),
+                child: ValueListenableBuilder(
+                  valueListenable: _draft,
+                  builder: (context, value, child) => Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      for (final idea in _starterPrompts)
+                        ActionChip(
+                          label: Text(idea),
+                          onPressed:
+                              !blocked &&
+                                  (value.text.isEmpty ||
+                                      _starterPrompts.contains(value.text))
+                              ? () => _fillDraft(idea)
+                              : null,
+                        ),
+                    ],
+                  ),
+                ),
+              );
+            }
+            final turn = (index - 2) ~/ 2;
+            if (turn < _exchanges.length) {
+              final exchange = _exchanges[turn];
+              return index.isEven
+                  ? _StudentCard(
+                      exchange.message,
+                      onPin: () => _pin(index, exchange.message),
+                    )
+                  : _replyCard(
+                      exchange.reply,
+                      turn + 1,
+                      blocked,
+                      source: index,
+                    );
+            }
+            if (index.isEven) return _StudentCard(_pending ?? '');
+            return Padding(
+              padding: const EdgeInsets.all(9),
+              child: Semantics(
+                liveRegion: true,
+                child: Text(
+                  'La mentora está preparando su respuesta…',
+                  style: TextStyle(color: context.colors.onSurfaceVariant),
+                ),
+              ),
+            );
+          },
+        ),
+      ],
+    );
+  }
+
+  Widget _immersiveVoice(BuildContext context, Widget studio, bool blocked) {
+    return Column(
+      children: [
+        Expanded(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 10, 12, 0),
+            child: studio,
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(14, 8, 14, 12),
+          child: ValueListenableBuilder(
+            valueListenable: _draft,
+            builder: (context, value, _) {
+              final status =
+                  _failure ??
+                  _voiceNotice ??
+                  (_sending ? 'Menthia está preparando su respuesta…' : null);
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (status != null)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 7),
+                      child: Semantics(
+                        liveRegion: true,
+                        child: Text(status, textAlign: TextAlign.center),
+                      ),
+                    ),
+                  if (value.text.trim().isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 6),
+                      child: Text(
+                        value.text,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.center,
+                      ),
+                    ),
+                  Wrap(
+                    alignment: WrapAlignment.center,
+                    spacing: 8,
+                    runSpacing: 5,
+                    children: [
+                      TextButton.icon(
+                        onPressed: () {
+                          setState(() => _immersive = false);
+                          if (_exchanges.isNotEmpty || _sending) _toBottom();
+                        },
+                        icon: const Icon(Icons.chat_outlined),
+                        label: Text(
+                          value.text.trim().isEmpty
+                              ? 'Ver conversación'
+                              : 'Editar en el chat',
+                        ),
+                      ),
+                      if (value.text.trim().isNotEmpty)
+                        FilledButton.icon(
+                          onPressed: blocked ? null : () => _send(),
+                          icon: const Icon(Icons.arrow_upward_rounded),
+                          label: const Text('Enviar dictado'),
+                        ),
+                    ],
+                  ),
+                ],
+              );
+            },
+          ),
+        ),
+      ],
     );
   }
 
@@ -825,10 +1057,27 @@ class _ConversationState extends State<Conversation>
     );
   }
 
-  Widget _replyCard(TutorReply reply, int index) => _TutorCard(
+  Widget _replyCard(
+    TutorReply reply,
+    int index,
+    bool blocked, {
+    required int source,
+  }) => _TutorCard(
     reply: reply,
     isSpeaking: _speaking == index,
     onPlay: _listening || _voiceBusy ? null : () => _read(index, reply.spoken),
+    onPin: () => _pin(source, reply.content),
+    onAction: blocked
+        ? null
+        : (instruction) {
+            final excerpt = String.fromCharCodes(reply.spoken.runes.take(320));
+            unawaited(
+              _sendMessage(
+                TurnIntent.dialogue,
+                quickAction: '$instruction Sobre este pasaje: «$excerpt»',
+              ),
+            );
+          },
   );
 }
 
@@ -840,6 +1089,7 @@ class _VoiceStudio extends StatelessWidget {
     required this.isListening,
     required this.lightweight,
     required this.voiceMode,
+    required this.immersive,
     required this.onSettings,
     required this.onChangeMode,
     this.onRead,
@@ -849,6 +1099,7 @@ class _VoiceStudio extends StatelessWidget {
   final AvatarMode mode;
   final VoiceTools voice;
   final bool isReading, isListening, lightweight, voiceMode;
+  final bool immersive;
   final VoidCallback onSettings, onChangeMode;
   final VoidCallback? onRead, onMic;
 
@@ -867,6 +1118,23 @@ class _VoiceStudio extends StatelessWidget {
             mode: mode,
             speech: voice.motion,
             lightweight: lightweight,
+          ),
+          Positioned.fill(
+            child: ListenableBuilder(
+              listenable: voice.motion,
+              builder: (context, _) {
+                final state = voice.motion.active ? AvatarMode.speaking : mode;
+                final active =
+                    state == AvatarMode.speaking ||
+                    state == AvatarMode.listening ||
+                    state == AvatarMode.thinking;
+                return CircuitLines(
+                  emphasis: active ? .86 : .54,
+                  aroundPortrait: true,
+                  halo: immersive && active ? state.light : null,
+                );
+              },
+            ),
           ),
           Positioned(
             right: 6,
@@ -910,11 +1178,11 @@ class _VoiceStudio extends StatelessWidget {
                       child: Text(
                         caption,
                         textAlign: TextAlign.center,
-                        maxLines: 2,
+                        maxLines: immersive ? 4 : 2,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
                           color: context.colors.onSurface,
-                          fontSize: 12,
+                          fontSize: immersive ? 16 : 12,
                           height: 1.2,
                         ),
                       ),
@@ -959,6 +1227,9 @@ class _VoiceStudio extends StatelessWidget {
                           style: IconButton.styleFrom(
                             backgroundColor: context.colors.primary,
                             foregroundColor: context.colors.onPrimary,
+                            minimumSize: immersive
+                                ? const Size.square(64)
+                                : null,
                           ),
                           icon: Icon(
                             isListening
@@ -1080,10 +1351,28 @@ class _TutorCard extends StatelessWidget {
     required this.reply,
     required this.isSpeaking,
     this.onPlay,
+    this.onPin,
+    this.onAction,
   });
   final TutorReply reply;
   final bool isSpeaking;
   final VoidCallback? onPlay;
+  final VoidCallback? onPin;
+  final ValueChanged<String>? onAction;
+  static const _actions = [
+    (
+      'Dame un ejemplo',
+      'Dame un ejemplo concreto relacionado con esta intervención.',
+    ),
+    (
+      'Cuestiona mi idea',
+      'Señala un supuesto concreto de mi planteamiento y formula una pregunta para ponerlo a prueba.',
+    ),
+    (
+      'Ponme a prueba',
+      'Crea una pregunta breve de práctica y espera mi respuesta antes de mostrar la solución.',
+    ),
+  ];
 
   @override
   Widget build(BuildContext context) {
@@ -1130,6 +1419,11 @@ class _TutorCard extends StatelessWidget {
                     size: 20,
                   ),
                 ),
+                IconButton(
+                  tooltip: 'Añadir al mapa',
+                  onPressed: onPin,
+                  icon: const Icon(Icons.bookmark_add_outlined, size: 20),
+                ),
               ],
             ),
             if (reply.feedback.isNotEmpty)
@@ -1173,6 +1467,20 @@ class _TutorCard extends StatelessWidget {
                   ),
                 ),
               ),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 7,
+              runSpacing: 2,
+              children: [
+                for (final (label, instruction) in _actions)
+                  ActionChip(
+                    label: Text(label),
+                    onPressed: onAction == null
+                        ? null
+                        : () => onAction!(instruction),
+                  ),
+              ],
+            ),
           ],
         ),
       ),
@@ -1181,8 +1489,9 @@ class _TutorCard extends StatelessWidget {
 }
 
 class _StudentCard extends StatelessWidget {
-  const _StudentCard(this.message);
+  const _StudentCard(this.message, {this.onPin});
   final String message;
+  final VoidCallback? onPin;
 
   @override
   Widget build(BuildContext context) => Align(
@@ -1200,9 +1509,21 @@ class _StudentCard extends StatelessWidget {
           bottomRight: Radius.circular(16),
         ),
       ),
-      child: SelectableText(
-        message,
-        style: TextStyle(color: context.colors.onPrimaryContainer),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: [
+          SelectableText(
+            message,
+            style: TextStyle(color: context.colors.onPrimaryContainer),
+          ),
+          if (onPin != null)
+            TextButton.icon(
+              onPressed: onPin,
+              icon: const Icon(Icons.bookmark_add_outlined, size: 18),
+              label: const Text('Añadir al mapa'),
+            ),
+        ],
       ),
     ),
   );

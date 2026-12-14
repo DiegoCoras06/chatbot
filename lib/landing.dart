@@ -85,6 +85,47 @@ class _LibraryState extends State<Library> {
     ),
   );
 
+  void _notebook() {
+    final client = widget.client;
+    if (client.requiresLogin && !client.signedIn) {
+      widget.onLogin(context, null);
+      return;
+    }
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (page) => LearningBookPage(
+          store: LearningStore(client),
+          onResume: (note) async {
+            final book = widget.catalog;
+            final selected =
+                [
+                  book.free,
+                  ...book.cases,
+                ].where((item) => item.id == note.caseId).firstOrNull ??
+                book.free;
+            final id = note.conversationId;
+            SavedConversation? saved;
+            if (id != null && client.signedIn) {
+              saved = await client.conversation(id);
+            }
+            if (!page.mounted) return;
+            await Navigator.of(page).push(
+              MaterialPageRoute<void>(
+                builder: (_) => Conversation(
+                  studyCase: selected,
+                  stages: book.stages,
+                  client: client,
+                  saved: saved,
+                  initialDraft: note.question,
+                ),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+
   void _info() => showDialog<void>(
     context: context,
     builder: (context) => AlertDialog(
@@ -209,6 +250,8 @@ class _LibraryState extends State<Library> {
                                       _jump(_cases);
                                     case 'history':
                                       _history();
+                                    case 'notebook':
+                                      _notebook();
                                     case 'info':
                                       _info();
                                     case 'logout':
@@ -245,6 +288,10 @@ class _LibraryState extends State<Library> {
                                       child: Text('Cerrar sesión'),
                                     ),
                                   ],
+                                  const PopupMenuItem(
+                                    value: 'notebook',
+                                    child: Text('Cuaderno de aprendizaje'),
+                                  ),
                                   const PopupMenuItem(
                                     value: 'info',
                                     child: Text('Acerca de y privacidad'),

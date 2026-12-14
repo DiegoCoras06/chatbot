@@ -264,6 +264,15 @@ class TutorClient extends ChangeNotifier {
     }
   }
 
+  Future<String> learningScope() async {
+    if (!requiresLogin) return 'device';
+    final payload = await _request('GET', '/v1/session', protected: true);
+    if (payload['user'] case {'id': final String id} when id.isNotEmpty) {
+      return 'account:$id';
+    }
+    throw const TutorFailure('No pudimos identificar tu cuenta.');
+  }
+
   Future<List<SavedConversation>> history() async {
     final data = await _request('GET', '/v1/conversations', protected: true);
     return [

@@ -4,6 +4,7 @@ import 'account_views.dart';
 import 'portrait_stage.dart';
 import 'conversation.dart';
 import 'design.dart';
+import 'learning.dart';
 import 'tutor.dart';
 
 part 'landing.dart';
