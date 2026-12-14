@@ -95,6 +95,26 @@ class _LibraryState extends State<Library> {
       MaterialPageRoute<void>(
         builder: (page) => LearningBookPage(
           store: LearningStore(client),
+          onPractice: (note) async {
+            final book = widget.catalog;
+            final selected =
+                [
+                  book.free,
+                  ...book.cases,
+                ].where((item) => item.id == note.caseId).firstOrNull ??
+                book.free;
+            await Navigator.of(page).push(
+              MaterialPageRoute<void>(
+                builder: (_) => Conversation(
+                  studyCase: selected,
+                  stages: book.stages,
+                  client: client,
+                  initialDraft: note.question,
+                  practiceNote: note,
+                ),
+              ),
+            );
+          },
           onResume: (note) async {
             final book = widget.catalog;
             final selected =

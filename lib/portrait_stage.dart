@@ -174,7 +174,22 @@ const _xs = <double>[
   1350,
   1600,
 ];
-const _upperRows = <double>[0, 420, 770, 970, 1080, 1180, 1260, 1292, 1318];
+const _upperRows = <double>[
+  0,
+  420,
+  770,
+  970,
+  1000,
+  1019,
+  1035,
+  1052,
+  1071,
+  1080,
+  1180,
+  1260,
+  1292,
+  1318,
+];
 const _lowerRows = <double>[
   1318,
   1337,
@@ -252,12 +267,24 @@ class _PortraitPainter extends CustomPainter {
     final photo = image;
     if (photo == null) return;
 
+    final seconds = ticker.value * 12;
     final time = ticker.value * 2 * math.pi;
+    final talking = speech?.active == true;
+    final blinkDistance = math.min(
+      (seconds - 3.4).abs(),
+      (seconds - 8.7).abs(),
+    );
+    final blink = reduced || frame != null
+        ? 0.0
+        : (1.0 - blinkDistance / .12).clamp(0.0, 1.0);
     final yaw =
         gaze.value.dx * .12 +
-        (reduced ? 0 : math.sin(time) * .038) +
+        (reduced ? 0 : math.sin(time) * (talking ? .057 : .038)) +
         (frame == null ? 0 : -.12 + .27 * progress);
-    final pitch = -gaze.value.dy * .09 + progress * .075;
+    final pitch =
+        -gaze.value.dy * .09 +
+        progress * .075 +
+        (talking && !reduced ? .018 * math.sin(seconds * 2.3) : 0);
     final float = reduced ? 0.0 : math.sin(time) * 9;
     final mouth = speech?.sample() ?? const MouthPose.closed();
 
@@ -273,7 +300,14 @@ class _PortraitPainter extends CustomPainter {
           (x - 810).clamp(-125.0, 125.0) *
               mouthWidth *
               math.max(0.0, 1 - (x - 810).abs() / 240);
-      final py = y - 1010 + open;
+      final eyeDistance = math.min((x - 671).abs(), (x - 950).abs());
+      final lid = blink == 0
+          ? 0.0
+          : blink *
+                math.exp(
+                  -math.pow(eyeDistance / 65, 4) - math.pow((y - 1035) / 40, 2),
+                );
+      final py = y - 1010 + open - (y - 1035) * lid * .94;
       final face = math.exp(
         -math.pow(px / 440, 2) - math.pow((y - 1020) / 600, 2),
       );

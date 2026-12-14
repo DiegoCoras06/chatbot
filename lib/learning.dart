@@ -8,7 +8,8 @@ import 'tutor.dart';
 enum ArgumentKind {
   claim('Afirmación', Icons.chat_bubble_outline_rounded),
   evidence('Evidencia', Icons.fact_check_outlined),
-  counter('Contraargumento', Icons.compare_arrows_rounded);
+  counter('Contraargumento', Icons.compare_arrows_rounded),
+  question('Pregunta abierta', Icons.help_outline_rounded);
 
   const ArgumentKind(this.label, this.icon);
   final String label;
@@ -16,6 +17,7 @@ enum ArgumentKind {
 }
 
 typedef ArgumentPin = ({ArgumentKind kind, int source, String quote});
+typedef ArgumentLink = ({int source, int target, ArgumentKind kind});
 typedef LearningNote = ({
   String id,
   String title,
@@ -107,8 +109,48 @@ class LearningStore {
         }),
       );
 
-  Future<void> deletePin(String session, int source) async =>
-      _storage.remove('${await _mapPrefix(session)}$source');
+  Future<void> deletePin(String session, int source) async {
+    for (final link in await links(session)) {
+      if (link.source == source || link.target == source) {
+        await _storage.remove('${await _linkPrefix(session)}${link.source}');
+      }
+    }
+    await _storage.remove('${await _mapPrefix(session)}$source');
+  }
+
+  Future<String> _linkPrefix(String session) async =>
+      '${await _prefix('connections')}${Uri.encodeComponent(session)}.';
+
+  Future<List<ArgumentLink>> links(String session) async => [
+    for (final link in await _items(await _linkPrefix(session)))
+      (
+        source: link['source'] as int,
+        target: link['target'] as int,
+        kind: ArgumentKind.values.byName(link['kind'] as String),
+      ),
+  ];
+
+  Future<void> saveLink(String session, ArgumentLink link) async {
+    final entries = await pins(session);
+    if (!entries.any(
+          (pin) => pin.source == link.source && pin.kind == link.kind,
+        ) ||
+        !entries.any(
+          (pin) => pin.source == link.target && pin.kind == ArgumentKind.claim,
+        ) ||
+        link.kind == ArgumentKind.claim ||
+        link.source == link.target) {
+      throw StateError('La conexión necesita una afirmación y otro mensaje.');
+    }
+    await _storage.setString(
+      '${await _linkPrefix(session)}${link.source}',
+      jsonEncode({
+        'source': link.source,
+        'target': link.target,
+        'kind': link.kind.name,
+      }),
+    );
+  }
 }
 
 class LearningBookPage extends StatefulWidget {
@@ -116,9 +158,11 @@ class LearningBookPage extends StatefulWidget {
     super.key,
     required this.store,
     required this.onResume,
+    this.onPractice,
   });
   final LearningStore store;
   final Future<void> Function(LearningNote) onResume;
+  final Future<void> Function(LearningNote)? onPractice;
 
   @override
   State<LearningBookPage> createState() => _LearningBookPageState();
@@ -167,10 +211,13 @@ class _LearningBookPageState extends State<LearningBookPage> {
     }
   }
 
-  Future<void> _resume(LearningNote note) async {
+  Future<void> _resume(
+    LearningNote note,
+    Future<void> Function(LearningNote) open,
+  ) async {
     setState(() => _busy = true);
     try {
-      await widget.onResume(note);
+      await open(note);
       if (mounted) _reload();
     } on TutorFailure catch (error) {
       if (mounted) {
@@ -266,9 +313,25 @@ class _LearningBookPageState extends State<LearningBookPage> {
                             SelectableText(note.question),
                           ],
                           const SizedBox(height: 9),
-                          OutlinedButton(
-                            onPressed: _busy ? null : () => _resume(note),
-                            child: const Text('Retomar práctica'),
+                          Wrap(
+                            spacing: 8,
+                            children: [
+                              if (widget.onPractice case final practice?
+                                  when note.question.isNotEmpty)
+                                FilledButton.tonalIcon(
+                                  onPressed: _busy
+                                      ? null
+                                      : () => _resume(note, practice),
+                                  icon: const Icon(Icons.play_arrow_rounded),
+                                  label: const Text('Practicar esta pregunta'),
+                                ),
+                              OutlinedButton(
+                                onPressed: _busy
+                                    ? null
+                                    : () => _resume(note, widget.onResume),
+                                child: const Text('Retomar práctica'),
+                              ),
+                            ],
                           ),
                         ],
                       ),
@@ -284,8 +347,16 @@ class _LearningBookPageState extends State<LearningBookPage> {
 }
 
 class NoteEditor extends StatefulWidget {
-  const NoteEditor({super.key, required this.question, required this.onSave});
+  const NoteEditor({
+    super.key,
+    required this.question,
+    required this.onSave,
+    this.initialConclusion = '',
+    this.initialChange = '',
+  });
   final String question;
+  final String initialConclusion;
+  final String initialChange;
   final Future<void> Function(String conclusion, String change, String question)
   onSave;
 
@@ -294,8 +365,10 @@ class NoteEditor extends StatefulWidget {
 }
 
 class _NoteEditorState extends State<NoteEditor> {
-  final _conclusion = TextEditingController();
-  final _change = TextEditingController();
+  late final _conclusion = TextEditingController(
+    text: widget.initialConclusion,
+  );
+  late final _change = TextEditingController(text: widget.initialChange);
   late final _question = TextEditingController(text: widget.question);
   bool _saving = false;
   String? _error;
@@ -389,22 +462,138 @@ class ArgumentMapSheet extends StatefulWidget {
     super.key,
     required this.store,
     required this.session,
+    this.onSource,
+    this.onClose,
   });
   final LearningStore store;
   final String session;
+  final ValueChanged<int>? onSource;
+  final VoidCallback? onClose;
 
   @override
   State<ArgumentMapSheet> createState() => _ArgumentMapSheetState();
 }
 
+typedef _MapEntries = ({List<ArgumentPin> pins, List<ArgumentLink> links});
+
 class _ArgumentMapSheetState extends State<ArgumentMapSheet> {
-  late Future<List<ArgumentPin>> _pins = widget.store.pins(widget.session);
+  late Future<_MapEntries> _entries = _load();
+
+  Future<_MapEntries> _load() async => (
+    pins: await widget.store.pins(widget.session),
+    links: await widget.store.links(widget.session),
+  );
 
   void _reload() {
-    final next = widget.store.pins(widget.session);
+    final next = _load();
     setState(() {
-      _pins = next;
+      _entries = next;
     });
+  }
+
+  void _open(int source) {
+    if (widget.onSource case final onSource?) {
+      onSource(source);
+    } else {
+      Navigator.pop(context, source);
+    }
+  }
+
+  Future<void> _connect(ArgumentPin pin, Iterable<ArgumentPin> claims) async {
+    final linked = await showDialog<int>(
+      context: context,
+      builder: (context) => SimpleDialog(
+        title: const Text('Vincular con una afirmación'),
+        children: [
+          for (final claim in claims)
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(context, claim.source),
+              child: Text(
+                claim.quote,
+                maxLines: 4,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+        ],
+      ),
+    );
+    if (!mounted || linked == null) return;
+    try {
+      await widget.store.saveLink(widget.session, (
+        source: pin.source,
+        target: linked,
+        kind: pin.kind,
+      ));
+      if (mounted) _reload();
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('No se pudo guardar la conexión.')),
+        );
+      }
+    }
+  }
+
+  Widget _entry(
+    ArgumentPin pin,
+    Iterable<ArgumentPin> claims,
+    List<ArgumentLink> links,
+  ) {
+    final link = links
+        .where((item) => item.source == pin.source && item.kind == pin.kind)
+        .firstOrNull;
+    final target = claims
+        .where((claim) => claim.source == link?.target)
+        .firstOrNull;
+    return Card(
+      color: context.colors.surfaceContainer,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          ListTile(
+            title: Text(
+              pin.quote,
+              maxLines: 3,
+              overflow: TextOverflow.ellipsis,
+            ),
+            onTap: () => _open(pin.source),
+            trailing: IconButton(
+              tooltip: 'Quitar del mapa',
+              onPressed: () => _remove(pin.source),
+              icon: const Icon(Icons.close_rounded, size: 20),
+            ),
+          ),
+          if (pin.kind != ArgumentKind.claim && claims.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(8, 0, 8, 6),
+              child: Wrap(
+                children: [
+                  if (target != null)
+                    TextButton(
+                      onPressed: () => _open(target.source),
+                      child: Text(
+                        '${switch (pin.kind) {
+                          ArgumentKind.evidence => 'Respalda',
+                          ArgumentKind.counter => 'Cuestiona',
+                          _ => 'Pregunta sobre',
+                        }} · ${target.quote}',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  IconButton(
+                    tooltip: target == null
+                        ? 'Vincular con una afirmación'
+                        : 'Cambiar conexión',
+                    onPressed: () => _connect(pin, claims),
+                    icon: const Icon(Icons.link_rounded),
+                  ),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
   }
 
   Future<void> _remove(int source) async {
@@ -426,19 +615,42 @@ class _ArgumentMapSheetState extends State<ArgumentMapSheet> {
   Widget build(BuildContext context) => SafeArea(
     child: ConstrainedBox(
       constraints: BoxConstraints(
-        maxHeight: MediaQuery.sizeOf(context).height * .83,
+        maxHeight: widget.onClose == null
+            ? MediaQuery.sizeOf(context).height * .83
+            : double.infinity,
       ),
-      child: FutureBuilder<List<ArgumentPin>>(
-        future: _pins,
+      child: FutureBuilder<_MapEntries>(
+        future: _entries,
         builder: (context, snapshot) {
-          final pins = snapshot.data ?? const <ArgumentPin>[];
+          final pins = snapshot.data?.pins ?? const <ArgumentPin>[];
+          final links = snapshot.data?.links ?? const <ArgumentLink>[];
+          final claims = pins.where((pin) => pin.kind == ArgumentKind.claim);
           return ListView(
             shrinkWrap: true,
-            padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
+            padding: EdgeInsets.fromLTRB(
+              16,
+              widget.onClose == null ? 0 : 12,
+              16,
+              16,
+            ),
             children: [
-              Text(
-                'Mapa de argumentos',
-                style: context.typography.headlineSmall,
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'Mapa de argumentos',
+                      style: widget.onClose == null
+                          ? context.typography.headlineSmall
+                          : context.typography.titleLarge,
+                    ),
+                  ),
+                  if (widget.onClose != null)
+                    IconButton(
+                      tooltip: 'Cerrar mapa',
+                      onPressed: widget.onClose,
+                      icon: const Icon(Icons.close_rounded),
+                    ),
+                ],
               ),
               const SizedBox(height: 8),
               if (snapshot.connectionState != ConnectionState.done)
@@ -450,13 +662,13 @@ class _ArgumentMapSheetState extends State<ArgumentMapSheet> {
                 )
               else if (pins.isEmpty)
                 const Text(
-                  'Usa «Añadir al mapa» en un mensaje para marcar una afirmación, una evidencia o un contraargumento.',
+                  'Usa «Añadir al mapa» en un mensaje. Luego conecta evidencias, contraargumentos o preguntas con una afirmación.',
                 )
               else
                 LayoutBuilder(
                   builder: (context, size) {
                     final columns =
-                        size.maxWidth >= 650 &&
+                        size.maxWidth >= 760 &&
                         MediaQuery.textScalerOf(context).scale(16) <= 20;
                     return Wrap(
                       spacing: 10,
@@ -465,7 +677,7 @@ class _ArgumentMapSheetState extends State<ArgumentMapSheet> {
                         for (final kind in ArgumentKind.values)
                           SizedBox(
                             width: columns
-                                ? (size.maxWidth - 20) / 3 - .1
+                                ? (size.maxWidth - 30) / 4 - .1
                                 : size.maxWidth,
                             child: DecoratedBox(
                               decoration: BoxDecoration(
@@ -509,29 +721,7 @@ class _ArgumentMapSheetState extends State<ArgumentMapSheet> {
                                     for (final pin in pins.where(
                                       (pin) => pin.kind == kind,
                                     ))
-                                      Card(
-                                        color: context.colors.surfaceContainer,
-                                        child: ListTile(
-                                          title: Text(
-                                            pin.quote,
-                                            maxLines: 3,
-                                            overflow: TextOverflow.ellipsis,
-                                          ),
-                                          onTap: () => Navigator.pop(
-                                            context,
-                                            pin.source,
-                                          ),
-                                          trailing: IconButton(
-                                            tooltip: 'Quitar del mapa',
-                                            onPressed: () =>
-                                                _remove(pin.source),
-                                            icon: const Icon(
-                                              Icons.close_rounded,
-                                              size: 20,
-                                            ),
-                                          ),
-                                        ),
-                                      ),
+                                      _entry(pin, claims, links),
                                   ],
                                 ),
                               ),

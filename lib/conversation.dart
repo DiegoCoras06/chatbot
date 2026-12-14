@@ -20,6 +20,7 @@ class Conversation extends StatefulWidget {
     this.startInVoiceMode = false,
     this.saved,
     this.initialDraft,
+    this.practiceNote,
   });
   final StudyCase studyCase;
   final List<String> stages;
@@ -27,6 +28,7 @@ class Conversation extends StatefulWidget {
   final bool startInVoiceMode;
   final SavedConversation? saved;
   final String? initialDraft;
+  final LearningNote? practiceNote;
 
   @override
   State<Conversation> createState() => _ConversationState();
@@ -43,6 +45,7 @@ class _ConversationState extends State<Conversation>
   String? _failure;
   String? _voiceNotice;
   bool _canRetryMic = false;
+  bool _dictatedDraft = false;
   int _stage = 0;
   int _version = 0;
   String? _conversationId;
@@ -55,6 +58,8 @@ class _ConversationState extends State<Conversation>
   bool _hasProposal = false;
   bool _interrupted = false;
   bool _lightweight = false;
+  bool _mapOpen = false;
+  int _mapRevision = 0;
   late bool _autoRead = widget.startInVoiceMode;
   late bool _immersive = widget.startInVoiceMode;
   late final _learning = LearningStore(widget.client);
@@ -163,8 +168,8 @@ class _ConversationState extends State<Conversation>
     final draft = _draft.text.trim();
     final message = switch (intent) {
       TurnIntent.dialogue => quickAction ?? draft,
-      TurnIntent.hint => 'Quiero una pista para continuar.',
-      TurnIntent.revise => 'Quiero revisar mi propuesta inicial.',
+      TurnIntent.hint => _hintRequest,
+      TurnIntent.revise => _revisionRequest,
     };
     if (message.isEmpty) return;
     if (message.length > 1800) {
@@ -189,7 +194,10 @@ class _ConversationState extends State<Conversation>
       _voiceNotice = null;
       _canRetryMic = false;
       _interrupted = false;
-      if (intent == TurnIntent.dialogue && quickAction == null) _draft.clear();
+      if (intent == TurnIntent.dialogue && quickAction == null) {
+        _draft.clear();
+        _dictatedDraft = false;
+      }
     });
     _toBottom();
     try {
@@ -322,6 +330,7 @@ class _ConversationState extends State<Conversation>
           text: text,
           selection: TextSelection.collapsed(offset: text.length),
         );
+        if (!_dictatedDraft) setState(() => _dictatedDraft = true);
       });
     } catch (_) {
       if (mounted && generation == _dictationGeneration) {
@@ -383,6 +392,7 @@ class _ConversationState extends State<Conversation>
   );
 
   void _fillDraft(String text) {
+    if (_dictatedDraft) setState(() => _dictatedDraft = false);
     _draft.value = TextEditingValue(
       text: text,
       selection: TextSelection.collapsed(offset: text.length),
@@ -423,6 +433,7 @@ class _ConversationState extends State<Conversation>
         quote: quote,
       ));
       if (mounted) {
+        setState(() => _mapRevision++);
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('${kind.label} guardada en el mapa.')),
         );
@@ -439,6 +450,10 @@ class _ConversationState extends State<Conversation>
   }
 
   Future<void> _showMap() async {
+    if (!_immersive && MediaQuery.sizeOf(context).width >= 1100) {
+      setState(() => _mapOpen = !_mapOpen);
+      return;
+    }
     final source = await showModalBottomSheet<int>(
       context: context,
       showDragHandle: true,
@@ -453,12 +468,17 @@ class _ConversationState extends State<Conversation>
   }
 
   Future<void> _saveConclusion(String suggestion) async {
+    final practice = widget.practiceNote;
     final saved = await showDialog<bool>(
       context: context,
       builder: (_) => NoteEditor(
-        question: suggestion,
+        question: practice?.question ?? suggestion,
+        initialChange: practice?.change ?? '',
+        initialConclusion: practice?.conclusion ?? '',
         onSave: (conclusion, change, question) => _learning.saveNote((
-          id: '${DateTime.now().microsecondsSinceEpoch}-${newConversationId()}',
+          id:
+              practice?.id ??
+              '${DateTime.now().microsecondsSinceEpoch}-${newConversationId()}',
           title: _studyCase.title,
           caseId: _studyCase.id,
           conversationId: _conversationId,
@@ -482,7 +502,21 @@ class _ConversationState extends State<Conversation>
     final next = latest.reply.category == 'solución'
         ? '¿En qué otra situación podría aplicar esta explicación?'
         : '¿Qué evidencia me ayudaría a revisar mi conclusión?';
-    final useNext = await showModalBottomSheet<bool>(
+    final ideas = _exchanges.asMap().entries.where((entry) {
+      final message = entry.value.message;
+      return message != _hintRequest &&
+          message != _revisionRequest &&
+          message != widget.practiceNote?.question &&
+          !message.startsWith('Quiero practicar un reto de transferencia.') &&
+          !_TutorCard._actions.any(
+            (action) => message.startsWith('${action.$2} Sobre este pasaje: «'),
+          );
+    });
+    final firstIdea = ideas.firstOrNull;
+    final lastIdea = ideas.lastOrNull;
+    final changed =
+        firstIdea?.value.message.trim() != lastIdea?.value.message.trim();
+    final useNext = await showModalBottomSheet<_SummaryAction>(
       context: context,
       showDragHandle: true,
       isScrollControlled: true,
@@ -503,18 +537,52 @@ class _ConversationState extends State<Conversation>
                 style: TextStyle(color: context.colors.onSurfaceVariant),
               ),
               const SizedBox(height: 22),
-              if (_exchanges.length > 1) ...[
-                Text(
-                  'Tu punto de partida',
-                  style: context.typography.titleMedium,
-                ),
-                const SizedBox(height: 6),
-                SelectableText(_exchanges.first.message),
-                const SizedBox(height: 18),
+              Text(
+                'Evolución de mi idea',
+                style: context.typography.titleLarge,
+              ),
+              const SizedBox(height: 10),
+              LayoutBuilder(
+                builder: (context, size) {
+                  final sideBySide = changed && size.maxWidth >= 440;
+                  final entries = [
+                    if (firstIdea != null)
+                      _ideaExcerpt(
+                        'Punto de partida',
+                        firstIdea.value.message,
+                        2 + firstIdea.key * 2,
+                      ),
+                    if (changed && lastIdea != null)
+                      _ideaExcerpt(
+                        'Última aportación',
+                        lastIdea.value.message,
+                        2 + lastIdea.key * 2,
+                      ),
+                  ];
+                  if (entries.isEmpty) {
+                    return const Text(
+                      'Escribe tu propia idea en el chat para poder compararla después.',
+                    );
+                  }
+                  return Wrap(
+                    spacing: 10,
+                    runSpacing: 10,
+                    children: [
+                      for (final item in entries)
+                        SizedBox(
+                          width: sideBySide
+                              ? (size.maxWidth - 10) / 2 - .1
+                              : size.maxWidth,
+                          child: item,
+                        ),
+                    ],
+                  );
+                },
+              ),
+              if (changed) ...[
+                const SizedBox(height: 8),
+                const Text('¿Qué evidencia o pregunta influyó en tu idea?'),
               ],
-              Text('Tu último mensaje', style: context.typography.titleMedium),
-              const SizedBox(height: 6),
-              SelectableText(latest.message),
               const SizedBox(height: 18),
               Text(
                 'Última intervención de Menthia',
@@ -535,15 +603,26 @@ class _ConversationState extends State<Conversation>
               Text(next),
               const SizedBox(height: 14),
               OutlinedButton.icon(
-                onPressed: () => Navigator.of(context).pop(false),
+                onPressed: () => Navigator.of(context).pop(_SummaryAction.save),
                 icon: const Icon(Icons.bookmark_add_outlined),
-                label: const Text('Guardar en el cuaderno'),
+                label: Text(
+                  widget.practiceNote == null
+                      ? 'Guardar en el cuaderno'
+                      : 'Actualizar nota',
+                ),
               ),
               if (_draft.text.isEmpty) ...[
                 const SizedBox(height: 18),
                 FilledButton(
-                  onPressed: () => Navigator.of(context).pop(true),
+                  onPressed: () =>
+                      Navigator.of(context).pop(_SummaryAction.question),
                   child: const Text('Usar esta pregunta'),
+                ),
+                TextButton.icon(
+                  onPressed: () =>
+                      Navigator.of(context).pop(_SummaryAction.transfer),
+                  icon: const Icon(Icons.swap_horiz_rounded),
+                  label: const Text('Iniciar reto de transferencia'),
                 ),
               ],
             ],
@@ -551,9 +630,53 @@ class _ConversationState extends State<Conversation>
         ),
       ),
     );
-    if (mounted && useNext == true && _draft.text.isEmpty) _fillDraft(next);
-    if (mounted && useNext == false) await _saveConclusion(next);
+    if (!mounted) return;
+    switch (useNext) {
+      case _SummaryAction.question:
+        if (_draft.text.isEmpty) _fillDraft(next);
+      case _SummaryAction.save:
+        await _saveConclusion(next);
+      case _SummaryAction.transfer:
+        if (_draft.text.isEmpty) {
+          final example = _studyCase.title.toLowerCase().contains('agua')
+              ? 'un centro educativo estudia cambiar su forma de evaluar'
+              : 'un barrio debe decidir cómo distribuir el agua durante una sequía';
+          final context = String.fromCharCodes(
+            (lastIdea?.value.message ?? latest.message).runes.take(260),
+          );
+          _fillDraft(
+            'Quiero practicar un reto de transferencia. En un caso distinto, '
+            '$example. Ayúdame a aplicar la forma de razonar de mi última '
+            'intervención («$context»). Plantea una pregunta a la vez.',
+          );
+        }
+      case null:
+        break;
+    }
   }
+
+  Widget _ideaExcerpt(String heading, String message, int source) => Card(
+    child: Padding(
+      padding: const EdgeInsets.all(13),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(heading, style: context.typography.titleSmall),
+          const SizedBox(height: 6),
+          SelectableText(message),
+          TextButton.icon(
+            onPressed: () {
+              Navigator.of(context).pop();
+              if (_immersive) setState(() => _immersive = false);
+              _goTo(source);
+            },
+            icon: const Icon(Icons.north_east_rounded, size: 15),
+            label: const Text('Ver mensaje'),
+          ),
+        ],
+      ),
+    ),
+  );
 
   AvatarMode get _avatarMode => AvatarMode.resolve(
     listening: _listening,
@@ -594,9 +717,9 @@ class _ConversationState extends State<Conversation>
               ),
               SwitchListTile(
                 secondary: const Icon(Icons.battery_saver_outlined),
-                title: const Text('Ahorro de batería'),
+                title: const Text('Movimiento reducido'),
                 subtitle: const Text(
-                  'Reduce los efectos y el movimiento en reposo',
+                  'Pausa los pulsos del circuito y el movimiento en reposo',
                 ),
                 value: _lightweight,
                 onChanged: (value) {
@@ -654,6 +777,14 @@ class _ConversationState extends State<Conversation>
           IconButton(
             tooltip: 'Mapa de argumentos',
             icon: const Icon(Icons.account_tree_outlined),
+            isSelected:
+                _mapOpen &&
+                !_immersive &&
+                MediaQuery.sizeOf(context).width >= 1100,
+            selectedIcon: Icon(
+              Icons.account_tree_rounded,
+              color: colors.primary,
+            ),
             onPressed: _showMap,
           ),
           if (!_immersive)
@@ -699,7 +830,7 @@ class _ConversationState extends State<Conversation>
               builder: (context, viewport) {
                 final showCompactStage =
                     !wide &&
-                    viewport.maxHeight >= 430 &&
+                    viewport.maxHeight >= 610 &&
                     MediaQuery.viewInsetsOf(context).bottom == 0;
                 final studio = _VoiceStudio(
                   mode: _avatarMode,
@@ -732,7 +863,7 @@ class _ConversationState extends State<Conversation>
                   children: [
                     if (wide)
                       SizedBox(
-                        width: viewport.maxWidth >= 1100 ? 365 : 304,
+                        width: viewport.maxWidth >= 1100 ? 290 : 270,
                         child: ListView(
                           padding: const EdgeInsets.all(16),
                           children: [
@@ -757,10 +888,7 @@ class _ConversationState extends State<Conversation>
                           if (showCompactStage)
                             Padding(
                               padding: const EdgeInsets.fromLTRB(12, 9, 12, 1),
-                              child: SizedBox(
-                                height: viewport.maxHeight > 620 ? 235 : 170,
-                                child: studio,
-                              ),
+                              child: SizedBox(height: 138, child: studio),
                             ),
                           Expanded(
                             child: _transcript(context, initial, blocked, wide),
@@ -769,6 +897,22 @@ class _ConversationState extends State<Conversation>
                         ],
                       ),
                     ),
+                    if (_mapOpen && viewport.maxWidth >= 1100) ...[
+                      VerticalDivider(width: 1, color: colors.outlineVariant),
+                      SizedBox(
+                        width: 302,
+                        child: ColoredBox(
+                          color: colors.surfaceContainer,
+                          child: ArgumentMapSheet(
+                            key: ValueKey(_mapRevision),
+                            store: _learning,
+                            session: _learningSession,
+                            onSource: _goTo,
+                            onClose: () => setState(() => _mapOpen = false),
+                          ),
+                        ),
+                      ),
+                    ],
                   ],
                 );
               },
@@ -929,7 +1073,6 @@ class _ConversationState extends State<Conversation>
 
   Widget _composer(BuildContext context, bool blocked) {
     final colors = context.colors;
-    const radius = BorderRadius.all(Radius.circular(15));
     final notice =
         _failure ??
         _voiceNotice ??
@@ -939,6 +1082,8 @@ class _ConversationState extends State<Conversation>
                   : 'Abriendo el micrófono…'
             : _listening
             ? 'Escuchando. Revisa el dictado antes de enviarlo.'
+            : _dictatedDraft && _draft.text.isNotEmpty && _speaking == null
+            ? 'Dictado listo para revisar y enviar.'
             : _speaking != null
             ? 'Menthia está leyendo la respuesta.'
             : _interrupted
@@ -1006,50 +1151,64 @@ class _ConversationState extends State<Conversation>
               ],
             ),
             const SizedBox(height: 4),
-            Row(
-              children: [
-                IconButton.filledTonal(
-                  tooltip: _listening
-                      ? 'Detener el dictado'
-                      : 'Dictar con el micrófono',
-                  icon: Icon(
-                    _listening ? Icons.stop_rounded : Icons.mic_none_rounded,
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 4),
+              decoration: BoxDecoration(
+                color: colors.surfaceContainerHigh,
+                border: Border.all(color: colors.outlineVariant),
+                borderRadius: BorderRadius.circular(21),
+              ),
+              child: Row(
+                children: [
+                  IconButton.filledTonal(
+                    tooltip: _listening
+                        ? 'Detener el dictado'
+                        : 'Dictar con el micrófono',
+                    icon: Icon(
+                      _listening ? Icons.stop_rounded : Icons.mic_none_rounded,
+                    ),
+                    onPressed: _sending || _voiceBusy ? null : _toggleMic,
                   ),
-                  onPressed: _sending || _voiceBusy ? null : _toggleMic,
-                ),
-                const SizedBox(width: 7),
-                Expanded(
-                  child: TextField(
-                    controller: _draft,
-                    focusNode: _draftFocus,
-                    readOnly: blocked,
-                    maxLines: 2,
-                    minLines: 1,
-                    keyboardType: TextInputType.multiline,
-                    maxLength: 1800,
-                    decoration: const InputDecoration(
-                      hintText: 'Escribe tu idea…',
-                      counterText: '',
-                      contentPadding: EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 11,
+                  const SizedBox(width: 7),
+                  Expanded(
+                    child: TextField(
+                      controller: _draft,
+                      focusNode: _draftFocus,
+                      readOnly: blocked,
+                      onChanged: (value) {
+                        if (value.trim().isEmpty && _dictatedDraft) {
+                          setState(() => _dictatedDraft = false);
+                        }
+                      },
+                      maxLines: 2,
+                      minLines: 1,
+                      keyboardType: TextInputType.multiline,
+                      maxLength: 1800,
+                      decoration: const InputDecoration(
+                        hintText: 'Escribe tu idea…',
+                        counterText: '',
+                        contentPadding: EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 11,
+                        ),
+                        border: InputBorder.none,
+                        enabledBorder: InputBorder.none,
                       ),
-                      border: OutlineInputBorder(borderRadius: radius),
                     ),
                   ),
-                ),
-                const SizedBox(width: 7),
-                ValueListenableBuilder(
-                  valueListenable: _draft,
-                  builder: (context, value, child) => IconButton.filled(
-                    tooltip: 'Enviar mensaje',
-                    icon: const Icon(Icons.arrow_upward_rounded),
-                    onPressed: blocked || value.text.trim().isEmpty
-                        ? null
-                        : () => _send(),
+                  const SizedBox(width: 7),
+                  ValueListenableBuilder(
+                    valueListenable: _draft,
+                    builder: (context, value, child) => IconButton.filled(
+                      tooltip: 'Enviar mensaje',
+                      icon: const Icon(Icons.arrow_upward_rounded),
+                      onPressed: blocked || value.text.trim().isEmpty
+                          ? null
+                          : () => _send(),
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ],
         ),
@@ -1080,6 +1239,11 @@ class _ConversationState extends State<Conversation>
           },
   );
 }
+
+enum _SummaryAction { save, question, transfer }
+
+const _hintRequest = 'Quiero una pista para continuar.';
+const _revisionRequest = 'Quiero revisar mi propuesta inicial.';
 
 class _VoiceStudio extends StatelessWidget {
   const _VoiceStudio({
@@ -1132,6 +1296,12 @@ class _VoiceStudio extends StatelessWidget {
                   emphasis: active ? .86 : .54,
                   aroundPortrait: true,
                   halo: immersive && active ? state.light : null,
+                  incoming: switch (state) {
+                    AvatarMode.listening => true,
+                    AvatarMode.speaking => false,
+                    _ => null,
+                  },
+                  reducedMotion: lightweight,
                 );
               },
             ),

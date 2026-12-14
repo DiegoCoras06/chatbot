@@ -30,15 +30,116 @@ void main() {
     addTearDown(second.close);
     final other = LearningStore(second);
     await other.saveNote((
-      id: '1', title: 'Tema', caseId: 'libre', conversationId: null,
-      conclusion: 'Otra cuenta', change: '', question: '',
+      id: '1',
+      title: 'Tema',
+      caseId: 'libre',
+      conversationId: null,
+      conclusion: 'Otra cuenta',
+      change: '',
+      question: '',
     ));
-    await other.savePin('same', (kind: ArgumentKind.claim, source: 2, quote: 'Otra cuenta'));
+    await other.savePin('same', (
+      kind: ArgumentKind.claim,
+      source: 2,
+      quote: 'Otra cuenta',
+    ));
     final own = LearningStore(first);
     expect(await own.notes(), isEmpty);
     expect(await own.pins('same'), isEmpty);
     expect((await other.notes()).single.conclusion, 'Otra cuenta');
     expect((await other.pins('same')).single.source, 2);
+  });
+
+  test(
+    'vincula una evidencia con una afirmación y limpia el vínculo al quitarla',
+    () async {
+      final client = TutorClient();
+      addTearDown(client.close);
+      final store = LearningStore(client);
+      const claim = (
+        kind: ArgumentKind.claim,
+        source: 2,
+        quote: 'La medida es eficaz.',
+      );
+      const evidence = (
+        kind: ArgumentKind.evidence,
+        source: 4,
+        quote: 'La prueba redujo los errores.',
+      );
+      const link = (source: 4, target: 2, kind: ArgumentKind.evidence);
+      await store.savePin('dialogue', claim);
+      await store.savePin('dialogue', evidence);
+      await store.saveLink('dialogue', link);
+      expect(await LearningStore(client).links('dialogue'), [link]);
+      expect(await store.links('other'), isEmpty);
+      await store.deletePin('dialogue', 2);
+      expect(await store.links('dialogue'), isEmpty);
+      expect(await store.pins('dialogue'), [evidence]);
+      await expectLater(store.saveLink('dialogue', link), throwsStateError);
+    },
+  );
+
+  testWidgets('abre el mapa al lado del chat y compara aportaciones reales', (
+    tester,
+  ) async {
+    const size = Size(1300, 900);
+    tester.view.physicalSize = size;
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final catalog = (await tester.runAsync(Casebook.load))!;
+    final client = TutorClient();
+    addTearDown(client.close);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: MediaQuery(
+          data: const MediaQueryData(size: size, disableAnimations: true),
+          child: Conversation(
+            studyCase: catalog.free,
+            stages: catalog.stages,
+            client: client,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Mapa de argumentos'));
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('Cerrar mapa'), findsOneWidget);
+    final input = find.byType(TextField);
+    expect(input.hitTestable(), findsOneWidget);
+    await tester.tap(find.byTooltip('Cerrar mapa'));
+    await tester.pumpAndSettle();
+
+    for (final idea in [
+      'La regla debe aplicarse a todos.',
+      'La evidencia justifica una excepción.',
+    ]) {
+      await tester.enterText(input, idea);
+      await tester.pump();
+      await tester.tap(find.byTooltip('Enviar mensaje'));
+      await tester.pumpAndSettle();
+    }
+    await tester.tap(find.text('Una pista'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Resumen'));
+    await tester.pumpAndSettle();
+    expect(find.text('Evolución de mi idea'), findsOneWidget);
+    expect(find.text('Punto de partida'), findsOneWidget);
+    expect(find.text('Última aportación'), findsOneWidget);
+    expect(
+      find.text('La evidencia justifica una excepción.').hitTestable(),
+      findsOneWidget,
+    );
+    await tester.ensureVisible(find.text('Iniciar reto de transferencia'));
+    await tester.tap(find.text('Iniciar reto de transferencia'));
+    await tester.pumpAndSettle();
+    final field = tester.widget<TextField>(input);
+    expect(field.controller?.text, contains('reto de transferencia'));
+    expect(
+      field.controller?.text,
+      contains('La evidencia justifica una excepción.'),
+    );
   });
 
   testWidgets('escenario de voz, acción rápida y enlace desde el mapa', (

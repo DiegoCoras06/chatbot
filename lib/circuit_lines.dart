@@ -2,16 +2,59 @@ import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 import 'design.dart';
 
-class CircuitLines extends StatelessWidget {
+class CircuitLines extends StatefulWidget {
   const CircuitLines({
     super.key,
     this.emphasis = 1,
     this.halo,
     this.aroundPortrait = false,
+    this.incoming,
+    this.reducedMotion = false,
   });
   final double emphasis;
   final Color? halo;
   final bool aroundPortrait;
+  final bool? incoming;
+  final bool reducedMotion;
+
+  @override
+  State<CircuitLines> createState() => _CircuitLinesState();
+}
+
+class _CircuitLinesState extends State<CircuitLines>
+    with SingleTickerProviderStateMixin {
+  late final _pulse = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 2100),
+  );
+
+  void _sync() {
+    if (widget.incoming != null &&
+        !widget.reducedMotion &&
+        !MediaQuery.disableAnimationsOf(context)) {
+      if (!_pulse.isAnimating) _pulse.repeat();
+    } else {
+      _pulse.stop();
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _sync();
+  }
+
+  @override
+  void didUpdateWidget(CircuitLines oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _sync();
+  }
+
+  @override
+  void dispose() {
+    _pulse.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) => IgnorePointer(
@@ -19,10 +62,12 @@ class CircuitLines extends StatelessWidget {
       child: CustomPaint(
         painter: _CircuitPainter(
           color: context.colors.secondary,
-          emphasis: emphasis,
+          emphasis: widget.emphasis,
           dark: context.colors.brightness == Brightness.dark,
-          halo: halo,
-          aroundPortrait: aroundPortrait,
+          halo: widget.halo,
+          aroundPortrait: widget.aroundPortrait,
+          incoming: widget.incoming,
+          pulse: _pulse.isAnimating ? _pulse : null,
         ),
       ),
     ),
@@ -36,12 +81,16 @@ class _CircuitPainter extends CustomPainter {
     required this.dark,
     required this.halo,
     required this.aroundPortrait,
-  });
+    required this.incoming,
+    required this.pulse,
+  }) : super(repaint: pulse);
   final Color color;
   final double emphasis;
   final bool dark;
   final Color? halo;
   final bool aroundPortrait;
+  final bool? incoming;
+  final Animation<double>? pulse;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -116,6 +165,24 @@ class _CircuitPainter extends CustomPainter {
       canvas.drawPath(path, trace);
       canvas.drawCircle(Offset(end, c), row % 3 == 0 ? 2.3 : 1.5, pin);
       if (row.isEven) canvas.drawCircle(Offset(x1, a), 1.4, pin);
+      if (pulse != null && row % 4 == 1) {
+        final metric = path.computeMetrics().first;
+        final phase = (pulse!.value + row * .083) % 1;
+        final head = metric.length * (incoming == true ? 1 - phase : phase);
+        final tail = head + (incoming == true ? 34 : -34);
+        final signal = halo ?? color;
+        final point = metric.getTangentForOffset(head)?.position;
+        canvas.drawPath(
+          metric.extractPath(math.min(head, tail), math.max(head, tail)),
+          Paint()
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1.7
+            ..color = signal.withValues(alpha: .52),
+        );
+        if (point != null) {
+          canvas.drawCircle(point, 2, Paint()..color = signal);
+        }
+      }
     }
     pin.color = ink.withValues(alpha: ink.a * .67);
     for (var row = 0; row < 5; row++) {
@@ -135,5 +202,7 @@ class _CircuitPainter extends CustomPainter {
       old.dark != dark ||
       old.emphasis != emphasis ||
       old.halo != halo ||
-      old.aroundPortrait != aroundPortrait;
+      old.aroundPortrait != aroundPortrait ||
+      old.incoming != incoming ||
+      old.pulse != pulse;
 }
